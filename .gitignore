@@ -1,0 +1,25 @@
+# Cargo 构建产物和 rustfmt 备份。二进制项目保留 Cargo.lock。
+/target/
+**/*.rs.bk
+
+# 本地测试、覆盖率和临时审查报告
+/reports/
+/coverage/
+/docs/review-report/
+*.profraw
+*.profdata
+
+# 在仓库根目录运行 Dustoff 时生成的本地文件
+/dustoff.lock
+/dustoff-log.lock
+/dustoff.log
+/dustoff.log.[0-9]*
+/history.jsonl
+
+# 编辑器和系统临时文件
+/.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini

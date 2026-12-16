@@ -2,22 +2,29 @@
 
 ## 当前身份与基线
 
-L3 行为与内部设计，尚未进入实施。无产品源码、构建或发布基线。
+已进入编码实施阶段，维护者已授权 P0–P3（见下方活动任务）。实施基线为 `c81a6c6`，工作区含未提交的产品源码、构建配置与文档改动，未执行 `git commit` 或 `git push`。P4–P6 未授权，未实施。
 
 ## 活动任务
 
-L3 独立设计文档复审首轮五项已在模式 A 复核中关闭，文档语义通过。编码前设计审查 D01 至 D06 已核销，工作区修订未发布，尚未授权实施。严格检查仍有原始 FRD 格式告警。
+- 授权：维护者 2026-12-16 授权实施 P0–P3，范围与红线见根 [AGENTS.md](../AGENTS.md)。
+- 进度：P0 工程初始化、P1 预演入口与互斥、P2 发现与归并、P3 完整预演均已实施并在 Linux 验证。Windows 原生能力未实施，见下方缺口。
+- 验证：测试与门禁的实测结果、覆盖映射与未测项见 [测试追踪](testing/traceability.md)。
+- 阻塞：无设计阻塞（Design Blocker 为空）。Windows 原生环境缺失，平台资格未通过。
+- 下一步：等待维护者安排独立代码审查。审查前不进入 P4。计划见 [V1 分阶段实施计划](plans/active/V1-implementation.md)。
 
-- 已按 Q65 A 补齐[运行文件单链接写入限制](design/observability.md#运行文件写入与硬链接)，见 [ADR-SAFE-044](adr/topics/safety.md#adr-safe-044)。两平台[写入与竞争场景](design/verification.md#运行文件写入与硬链接)尚未实测。
-- 按维护者授权修正[记录模块的平台权限](design/architecture.md#依赖方向)、[旧锁数量说明](adr/topics/safety.md#adr-safe-036)及[路径显示碰撞前提](design/verification.md#审计路径可表示性)，补齐[计量缺口标记](design/observability.md#审计失败与统计完整性)。
-- Q66 A 已明确[仅有计量缺口时的查询退出码](design/api-contract.md#历史查询结果)，补齐[混合故障验收](design/verification.md#历史汇总口径)。
+## 本轮实施缺口
 
-按维护者授权确认 D01 [职责与依赖方向](design/architecture.md#依赖方向)、D02 [验证分层](design/verification.md#需求与验证层次)、D03 [抽象与故障注入](engineering/coding-constraints.md)、D04 [平台资格](engineering/build-and-release.md#验证与资格)。依赖图、工具链和双平台行为尚未实测。
+以下缺口未关闭，相关能力不得标记为通过。明细与测试入口见测试追踪。
 
-已锁定[工程基线](engineering/coding-constraints.md#工程基线适用范围)，当前接续入口为 [V1 分阶段实施计划](plans/active/V1-implementation.md)。尚未启动 P0，等待维护者明确编码授权。首个业务里程碑是完整预演，真实删除另设资格检查。
+### 缺口清单
 
-- D05 / Q67 A 已确认[配置覆盖限制](design/api-contract.md#配置路径与初始化)，见 [ADR-SAFE-046](adr/topics/safety.md#adr-safe-046)。双平台[初始化写入与竞争验收](design/verification.md#配置入口与编解码)待实测。
-- D06 / Q68 A 已确认[删除结果未知](design/observability.md#清理结果与成功次数)，见 [ADR-SAFE-047](adr/topics/safety.md#adr-safe-047)。[停止与记账场景](design/verification.md#删除结果未知)待验证。
+| 缺口 | 影响 | 处理 |
+| --- | --- | --- |
+| Windows 原生能力未实施（文件身份、重解析点、只读属性、长路径、共享冲突） | Windows 上预演对全部候选按“身份无法核验”跳过，不误判可删，退出码按局部故障处理 | 需原生 Windows 环境后另行授权实现与资格验证 |
+| 挂载边界实测（挂载 ID 不同的子目录、绑定挂载） | 代码路径已实现，未实测 | 需具备挂载权限的 Linux 环境补测 |
+| 运行日志故障注入（写入失败、轮转中断、重新打开失败） | P1 准出条件未满足 | 补故障注入测试后再关闭 |
+| 发现适配逐类实测（上游映射变化、证据失效、跨项目冲突） | P2 准出条件未满足 | 补测后再关闭 |
+| 真实 Cargo 持锁语义 | 当前以 `flock(1)` 模拟 | 补真实 Cargo 验证 |
 
 ## 关键决策清单
 

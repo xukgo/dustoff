@@ -1,0 +1,37 @@
+[package]
+name = "dustoff"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90.0"
+publish = false
+description = "Rust 构建产物定时清理工具（V1 预演阶段）"
+
+[[bin]]
+name = "dustoff"
+path = "src/main.rs"
+
+[dependencies]
+# 上游仅用于类型与产物路径映射（ProjectType、Project::artifact_dirs），禁止调用其扫描、测量与清理入口。
+kondo-lib = "=0.9.0"
+clap = { version = "4.6.10", features = ["derive"] }
+humantime = "2.4.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+toml = "1.2.3"
+tracing = "0.1.45"
+tracing-subscriber = "0.3.24"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
