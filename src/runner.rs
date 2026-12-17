@@ -1,7 +1,13 @@
 //! 命令分发与单轮编排。
 //!
-//! 当前接通范围：`run --dry-run`（P1–P3）。其余命令返回“尚未接通”的失败，不进入清理流程。
+//! 当前开放预演、初始化和只读历史查询。真实清理与调度保持关闭。
 //! 锁顺序：单实例锁 → 日志目录锁 → （真实模式的历史锁，P4 起接通）。释放按逆序进行。
+
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "P4 三锁编排仅用已知结果验证，真实清理入口仍关闭")
+)]
+mod audit;
 
 use std::path::Path;
 use std::time::SystemTime;
@@ -32,8 +38,42 @@ pub fn dispatch(cli: Cli) -> u8 {
         Command::Run { dry_run: true } => run_dry(config, cli.verbose),
         Command::Run { dry_run: false } => not_wired("run（真实清理）", "P5"),
         Command::Daemon { .. } => not_wired("daemon", "P6"),
-        Command::History { .. } => not_wired("history", "P4"),
-        Command::Init { .. } => not_wired("init", "P4"),
+        Command::History { limit, all, json } => {
+            history(config, if all { usize::MAX } else { limit }, json)
+                .unwrap_or_else(command_error)
+        }
+        Command::Init { force } => match config::init(config, force) {
+            Ok(path) => {
+                println!(
+                    "已生成配置 {}，请填写 scan_roots 并先执行 dustoff run --dry-run。",
+                    display::show_path(&path)
+                );
+                EXIT_OK
+            }
+            Err(err) => command_error(err),
+        },
+    }
+}
+
+fn command_error(err: impl std::fmt::Display) -> u8 {
+    eprintln!("ERROR {}", display::escape_control(&err.to_string()));
+    EXIT_OVERALL
+}
+
+fn history(
+    config: Option<&Path>,
+    limit: usize,
+    json: bool,
+) -> Result<u8, Box<dyn std::error::Error>> {
+    let snap = config::load(config)?;
+    let result = crate::history::query(&snap.history_path, limit)
+        .map_err(|err| format!("{}: {err}", display::show_path(&snap.history_path)))?;
+    result.output(std::io::stdout().lock(), json)?;
+    if result.damaged > 0 {
+        eprintln!("WARN 历史中有 {} 条损坏记录，统计不完整。", result.damaged);
+        Ok(EXIT_LOCAL)
+    } else {
+        Ok(EXIT_OK)
     }
 }
 

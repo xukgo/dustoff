@@ -256,6 +256,15 @@ impl RunLog {
         guard.failure.clone()
     }
 
+    /// 审计事件必须同步拿到文件写入结果，不依赖订阅者的 Drop 回调。
+    #[cfg_attr(not(test), allow(dead_code, reason = "P4 写入端仅在沙箱验证"))]
+    pub fn confirm_event(&self, text: &str) -> Result<(), LogError> {
+        self.sink
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_text(text)
+    }
+
     fn make_writer(&self) -> EventWriter {
         EventWriter {
             sink: Arc::clone(&self.sink),

@@ -1,0 +1,35 @@
+# Dustoff 配置。请确认永久删除范围，先执行 dustoff run --dry-run。
+# 仅填写具体开发目录，不要填写磁盘根目录或主目录。普通相对路径无效。
+# 换盘或挂载变化后，同一路径可能清理另一设备上的数据。
+# 示例：scan_roots = ["@PROJECTS@"]
+scan_roots = []
+# 排除目录及其整个子树，适用于所有扫描根。
+exclude_paths = []
+# daemon 启动即尝试清理，间隔从每轮结束起算。
+check_interval = "10m"
+# 按产物自身的闲置时长判断，冷却底线不得低于 1m。
+default_idle_time = "72h"
+safety_cooldown = "10m"
+# 在扫描根或普通目录放置标记可保护整棵子树。.noclean 始终有效。
+# 更换自定义名称前，请迁移仍需保护的旧标记。
+ignore_marker = ".noclean"
+
+[logging]
+# 留空使用平台默认数据目录。运行日志按大小轮转，保留数不含活动文件。
+log_dir = ""
+max_log_size_mb = 10
+max_log_files = 5
+# JSONL 历史文件。切换前请自行迁移历史或排除旧目录，否则旧文件可能随产物永久删除。
+history_file = ""
+
+# 可选的类型阈值覆盖，未设置时继承全局值。
+# [type_overrides]
+# cargo = "168h"
+
+# 可选规则按声明顺序取首条命中。精确名称可能授权默认关闭的产物。
+# 目标仅匹配锚点所在目录的直接子目录。
+# [[custom_rules]]
+# name = "cmake-clion"
+# anchors = ["CMakeLists.txt"]
+# targets = ["cmake-build-*", "out"]
+# idle_time = "48h"

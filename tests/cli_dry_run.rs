@@ -4,10 +4,9 @@
 mod common;
 use common::*;
 use std::fs::{self, File};
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+#[path = "common/cargo_build.rs"]
+mod cargo_build;
 
 #[test]
 fn dry_run_lists_expired_candidates_and_changes_nothing() -> TestResult {
@@ -230,11 +229,7 @@ fn unwired_subcommands_fail_without_side_effects() -> TestResult {
     let sandbox = Sandbox::new()?;
     sandbox.write_config(&sandbox.default_config_body())?;
     let before = snapshot(sandbox.root())?;
-    for args in [
-        vec!["daemon", "--dry-run"],
-        vec!["history"],
-        vec!["init", "--force"],
-    ] {
+    for args in [vec!["daemon", "--dry-run"], vec!["daemon"]] {
         let output = sandbox.dustoff(&args)?;
         assert_eq!(code(&output), 1, "{args:?}");
         assert!(text(&output).1.contains("尚未接通"), "{args:?}");
@@ -250,12 +245,17 @@ fn unwired_subcommands_fail_without_side_effects() -> TestResult {
 #[test]
 fn help_and_version_exit_zero() -> TestResult {
     let sandbox = Sandbox::new()?;
+    let before = snapshot(sandbox.root())?;
     for args in [["--help"], ["--version"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_dustoff"))
             .env("HOME", sandbox.home())
+            .env("XDG_CONFIG_HOME", sandbox.home().join(".config"))
+            .current_dir(sandbox.root())
             .args(args)
             .output()?;
         assert_eq!(code(&output), 0, "{args:?}");
+        assert!(!output.stdout.is_empty());
+        assert_eq!(snapshot(sandbox.root())?, before);
     }
     Ok(())
 }
@@ -322,7 +322,8 @@ fn closed_builtin_with_wildcard_only_match_is_not_authorized() -> TestResult {
     age_tree(&sandbox.projects(), 10)?;
     let body = String::from(
         "scan_roots = [\"{root}/projects\"]\n[logging]\nlog_dir = \"{root}/logs\"\n\n\
-         [[custom_rules]]\nname = \"xwin-wild\"\nanchors = [\"Cargo.toml\"]\ntargets = [\"*-cache\"]\n",
+         [[custom_rules]]\nname = \"xwin-wild\"\nanchors = [\"Cargo.toml\"]\ntargets = [\"*-cache\"]\n\
+         [[custom_rules]]\nname = \"later\"\nanchors = [\"Cargo.toml\"]\ntargets = [\".xwin-cache\"]\n",
     );
     sandbox.write_config(&body)?;
     let output = sandbox.dry_run()?;
@@ -631,97 +632,28 @@ fn relative_xdg_config_home_is_rejected_without_fallback() -> TestResult {
     Ok(())
 }
 
-/// 真实 cargo 构建进程。构建脚本就绪后阻塞，直到测试写入释放信号；丢弃时若仍在运行则终止。
-struct Building {
-    child: Child,
-}
-
-impl Drop for Building {
-    fn drop(&mut self) {
-        if matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-const BUILD_RS: &str = r#"
-use std::{env, fs, path::Path, thread, time::{Duration, Instant}};
-fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    let started = env::var_os("DUSTOFF_TEST_STARTED").unwrap_or_default();
-    let release = env::var_os("DUSTOFF_TEST_RELEASE").unwrap_or_default();
-    let _ = fs::write(&started, b"started");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !Path::new(&release).exists() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-"#;
-
-fn wait_for_marker(path: &Path, child: &mut Child) -> TestResult {
-    let deadline = Instant::now() + Duration::from_secs(120);
-    while !path.exists() {
-        if let Some(status) = child.try_wait()? {
-            return Err(format!("cargo build 提前退出: {status}").into());
-        }
-        if Instant::now() >= deadline {
-            return Err("等待构建脚本就绪超时".into());
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
-    Ok(())
-}
-
 #[test]
 fn real_cargo_build_holding_its_lock_is_reported_busy() -> TestResult {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let sandbox = Sandbox::new()?;
     sandbox.write_config(&sandbox.default_config_body())?;
     let live = sandbox.projects().join("live-rs");
-    fs::create_dir_all(live.join("src"))?;
-    fs::write(
-        live.join("Cargo.toml"),
-        "[package]\nname = \"live\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
-    )?;
-    fs::write(live.join("src/lib.rs"), "")?;
-    fs::write(live.join("build.rs"), BUILD_RS)?;
-    let started = sandbox.root().join("started");
-    let release = sandbox.root().join("release");
-    let log = File::create(sandbox.root().join("cargo.log"))?;
+    cargo_build::while_building(sandbox.root(), &live, || {
+        age_tree(&sandbox.projects(), 10)?;
+        let before = snapshot(&sandbox.projects())?;
 
-    let child = Command::new(&cargo)
-        .arg("build")
-        .current_dir(&live)
-        .env("CARGO_TARGET_DIR", live.join("target"))
-        .env("DUSTOFF_TEST_STARTED", &started)
-        .env("DUSTOFF_TEST_RELEASE", &release)
-        .stdout(Stdio::from(log.try_clone()?))
-        .stderr(Stdio::from(log))
-        .spawn()?;
-    let mut building = Building { child };
-    wait_for_marker(&started, &mut building.child)?;
-    age_tree(&sandbox.projects(), 10)?;
-    let before = snapshot(&sandbox.projects())?;
+        let output = sandbox.dry_run()?;
+        let (stdout, stderr) = text(&output);
+        assert_eq!(code(&output), 0, "stdout: {stdout}\nstderr: {stderr}");
+        let row = candidate_row(&stdout, "live-rs/target").unwrap_or_default();
+        assert!(row.starts_with("跳过(构建锁占用)"), "{stdout}");
+        assert_eq!(
+            snapshot(&sandbox.projects())?,
+            before,
+            "探测不得改写构建锁或产物"
+        );
 
-    let output = sandbox.dry_run()?;
-    let (stdout, stderr) = text(&output);
-    assert_eq!(code(&output), 0, "stdout: {stdout}\nstderr: {stderr}");
-    let row = candidate_row(&stdout, "live-rs/target").unwrap_or_default();
-    assert!(row.starts_with("跳过(构建锁占用)"), "{stdout}");
-    assert_eq!(
-        snapshot(&sandbox.projects())?,
-        before,
-        "探测不得改写构建锁或产物"
-    );
-
-    fs::write(&release, b"")?;
-    let status = building.child.wait()?;
-    if !status.success() {
-        let log_text = fs::read_to_string(sandbox.root().join("cargo.log")).unwrap_or_default();
-        return Err(format!("cargo build 失败 {status}: {log_text}").into());
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[test]

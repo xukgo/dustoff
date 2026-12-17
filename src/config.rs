@@ -21,6 +21,12 @@ pub const MIN_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
+    #[error("初始化配置失败 {path}: {source}")]
+    Write {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("无法确定默认位置: {0}")]
     NoLocation(&'static str),
     #[error("读取配置文件失败 {path}: {source}")]
@@ -254,16 +260,48 @@ pub fn default_data_dir(home: Option<&Path>) -> Result<PathBuf, ConfigError> {
 /// 读取并校验配置。`explicit` 为命令行 `--config`，存在时不回退默认位置。
 pub fn load(explicit: Option<&Path>) -> Result<Snapshot, ConfigError> {
     let home = std::env::home_dir();
-    let config_path = match explicit {
+    let config_path = config_path(explicit, home.as_deref())?;
+    let text = read_config_text(&config_path)?;
+    let data_dir = default_data_dir(home.as_deref())?;
+    parse_snapshot(&text, config_path, home.as_deref(), data_dir)
+}
+
+fn config_path(explicit: Option<&Path>, home: Option<&Path>) -> Result<PathBuf, ConfigError> {
+    Ok(match explicit {
+        Some(path) if path.as_os_str().is_empty() => {
+            return Err(invalid("config", "配置路径不能为空"));
+        }
         Some(path) => std::path::absolute(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
             source,
         })?,
-        None => default_config_path(home.as_deref())?,
+        None => default_config_path(home)?,
+    })
+}
+
+/// 初始化不读取旧配置，也不查找用户项目。
+pub fn init(explicit: Option<&Path>, force: bool) -> Result<PathBuf, ConfigError> {
+    use crate::platform::checked_file;
+    use std::io::Write;
+    let path = config_path(explicit, std::env::home_dir().as_deref())?;
+    let example = if cfg!(windows) {
+        "D:/Code"
+    } else {
+        "~/Projects"
     };
-    let text = read_config_text(&config_path)?;
-    let data_dir = default_data_dir(home.as_deref())?;
-    parse_snapshot(&text, config_path, home.as_deref(), data_dir)
+    let template = include_str!("config-template.toml").replace("@PROJECTS@", example);
+    let write = || -> std::io::Result<()> {
+        let mut file = checked_file::writer(&path, force, false)?;
+        checked_file::verify(&path, &file, true)?;
+        file.set_len(0)?;
+        file.write_all(template.as_bytes())?;
+        file.flush()
+    };
+    write().map_err(|source| ConfigError::Write {
+        path: path.clone(),
+        source,
+    })?;
+    Ok(path)
 }
 
 /// 读取配置文本。非普通文件（如 FIFO）直接拒绝，不阻塞。
@@ -707,15 +745,19 @@ mod tests {
     use super::*;
 
     fn home() -> PathBuf {
-        PathBuf::from("/sandbox/home/alice")
+        PathBuf::from(if cfg!(windows) {
+            "C:/sandbox/home/alice"
+        } else {
+            "/sandbox/home/alice"
+        })
     }
 
     fn parse(text: &str) -> Result<Snapshot, ConfigError> {
         parse_snapshot(
             text,
-            PathBuf::from("/sandbox/conf/config.toml"),
+            home().join("conf/config.toml"),
             Some(&home()),
-            PathBuf::from("/sandbox/home/alice/.local/share/dustoff"),
+            home().join(".local/share/dustoff"),
         )
     }
 
@@ -729,7 +771,7 @@ mod tests {
         assert_eq!(snap.log_max_bytes, 10 * 1024 * 1024);
         assert_eq!(
             snap.history_path,
-            PathBuf::from("/sandbox/home/alice/.local/share/dustoff/history.jsonl")
+            home().join(".local/share/dustoff/history.jsonl")
         );
         Ok(())
     }
@@ -762,40 +804,44 @@ mod tests {
     fn root_and_home_are_forbidden_scan_roots() {
         assert!(parse("scan_roots = [\"/\"]").is_err());
         assert!(parse("scan_roots = [\"~\"]").is_err());
-        assert!(parse("scan_roots = [\"/sandbox/home/alice/\"]").is_err());
-        assert!(parse("scan_roots = [\"/sandbox/home/alice/./\"]").is_err());
-        assert!(parse("scan_roots = [\"/sandbox/home/alice/x/..\"]").is_err());
+        if cfg!(windows) {
+            assert!(parse(r#"scan_roots = ["C:/"]"#).is_err());
+        }
+        let home = home().display().to_string();
+        for suffix in ["/", "/./", "/x/.."] {
+            assert!(parse(&format!(r#"scan_roots = ["{home}{suffix}"]"#)).is_err());
+        }
     }
 
     #[test]
     fn cooldown_below_one_minute_is_rejected() {
-        let text = "scan_roots = [\"/d\"]\nsafety_cooldown = \"59s\"";
+        let text = "scan_roots = [\"~/d\"]\nsafety_cooldown = \"59s\"";
         assert!(parse(text).is_err());
     }
 
     #[test]
     fn zero_check_interval_is_rejected() {
-        assert!(parse("scan_roots = [\"/d\"]\ncheck_interval = \"0s\"").is_err());
+        assert!(parse("scan_roots = [\"~/d\"]\ncheck_interval = \"0s\"").is_err());
     }
 
     #[test]
     fn unknown_fields_are_rejected() {
-        assert!(parse("scan_roots = [\"/d\"]\nexclude_path = [\"/x\"]").is_err());
-        assert!(parse("scan_roots = [\"/d\"]\n[logging]\nlog_dirr = \"/x\"").is_err());
+        assert!(parse("scan_roots = [\"~/d\"]\nexclude_path = [\"/x\"]").is_err());
+        assert!(parse("scan_roots = [\"~/d\"]\n[logging]\nlog_dirr = \"/x\"").is_err());
     }
 
     #[test]
     fn type_override_keys_fold_case_and_reject_duplicates() -> Result<(), ConfigError> {
-        let snap = parse("scan_roots = [\"/d\"]\n[type_overrides]\nCaRgO = \"72h\"")?;
+        let snap = parse("scan_roots = [\"~/d\"]\n[type_overrides]\nCaRgO = \"72h\"")?;
         assert_eq!(
             snap.type_overrides.get("cargo"),
             Some(&Duration::from_secs(72 * 3600))
         );
         assert!(
-            parse("scan_roots = [\"/d\"]\n[type_overrides]\nCargo = \"1h\"\ncargo = \"2h\"")
+            parse("scan_roots = [\"~/d\"]\n[type_overrides]\nCargo = \"1h\"\ncargo = \"2h\"")
                 .is_err()
         );
-        assert!(parse("scan_roots = [\"/d\"]\n[type_overrides]\ncarog = \"1h\"").is_err());
+        assert!(parse("scan_roots = [\"~/d\"]\n[type_overrides]\ncarog = \"1h\"").is_err());
         Ok(())
     }
 
@@ -818,7 +864,7 @@ mod tests {
         ];
         for target in bad_targets {
             let text = format!(
-                "scan_roots = [\"/d\"]\n[[custom_rules]]\nname = \"r\"\nanchors = [\"CMakeLists.txt\"]\ntargets = [\"{target}\"]"
+                "scan_roots = [\"~/d\"]\n[[custom_rules]]\nname = \"r\"\nanchors = [\"CMakeLists.txt\"]\ntargets = [\"{target}\"]"
             );
             assert!(parse(&text).is_err(), "应拒绝目标 {target}");
         }
@@ -828,17 +874,17 @@ mod tests {
     fn custom_rule_anchor_rules() {
         for anchor in ["", ".", "..", "/abs", "a/b", "*.csproj"] {
             let text = format!(
-                "scan_roots = [\"/d\"]\n[[custom_rules]]\nname = \"r\"\nanchors = [\"{anchor}\"]\ntargets = [\"out\"]"
+                "scan_roots = [\"~/d\"]\n[[custom_rules]]\nname = \"r\"\nanchors = [\"{anchor}\"]\ntargets = [\"out\"]"
             );
             assert!(parse(&text).is_err(), "应拒绝锚点 {anchor:?}");
         }
-        assert!(parse("scan_roots = [\"/d\"]\n[[custom_rules]]\nname = \"r\"\nanchors = []\ntargets = [\"out\"]").is_err());
+        assert!(parse("scan_roots = [\"~/d\"]\n[[custom_rules]]\nname = \"r\"\nanchors = []\ntargets = [\"out\"]").is_err());
     }
 
     #[test]
     fn valid_custom_rule_is_kept_with_optional_idle() -> Result<(), ConfigError> {
         let snap = parse(
-            "scan_roots = [\"/d\"]\n[[custom_rules]]\nname = \"cmake-clion\"\nanchors = [\"CMakeLists.txt\"]\ntargets = [\"cmake-build-*\", \"out\"]\nidle_time = \"48h\"",
+            "scan_roots = [\"~/d\"]\n[[custom_rules]]\nname = \"cmake-clion\"\nanchors = [\"CMakeLists.txt\"]\ntargets = [\"cmake-build-*\", \"out\"]\nidle_time = \"48h\"",
         )?;
         assert_eq!(snap.custom_rules.len(), 1);
         assert_eq!(snap.custom_rules[0].targets.len(), 2);
@@ -851,28 +897,28 @@ mod tests {
 
     #[test]
     fn history_path_conflicting_with_runtime_files_is_rejected() {
-        let text = "scan_roots = [\"/d\"]\n[logging]\nhistory_file = \"/sandbox/home/alice/.local/share/dustoff/dustoff.lock\"";
+        let text = "scan_roots = [\"~/d\"]\n[logging]\nhistory_file = \"~/.local/share/dustoff/dustoff.lock\"";
         assert!(parse(text).is_err());
-        let text = "scan_roots = [\"/d\"]\n[logging]\nlog_dir = \"/logs\"\nhistory_file = \"/logs/dustoff.log.2\"";
+        let text = "scan_roots = [\"~/d\"]\n[logging]\nlog_dir = \"~/logs\"\nhistory_file = \"~/logs/dustoff.log.2\"";
         assert!(parse(text).is_err());
-        let text = "scan_roots = [\"/d\"]\n[logging]\nhistory_file = \"/sandbox/conf/config.toml\"";
+        let text = "scan_roots = [\"~/d\"]\n[logging]\nhistory_file = \"~/conf/config.toml\"";
         assert!(parse(text).is_err());
     }
 
     #[test]
     fn max_log_files_defaults_to_five_and_must_be_at_least_one() {
         let count = |text: &str| parse(text).map(|snap| snap.log_max_files).ok();
-        assert_eq!(count("scan_roots = [\"/d\"]"), Some(5));
+        assert_eq!(count("scan_roots = [\"~/d\"]"), Some(5));
         assert_eq!(
-            count("scan_roots = [\"/d\"]\n[logging]\nmax_log_files = 1"),
+            count("scan_roots = [\"~/d\"]\n[logging]\nmax_log_files = 1"),
             Some(1)
         );
         assert_eq!(
-            count("scan_roots = [\"/d\"]\n[logging]\nmax_log_files = 0"),
+            count("scan_roots = [\"~/d\"]\n[logging]\nmax_log_files = 0"),
             None
         );
         assert_eq!(
-            count("scan_roots = [\"/d\"]\n[logging]\nmax_log_files = -1"),
+            count("scan_roots = [\"~/d\"]\n[logging]\nmax_log_files = -1"),
             None
         );
     }
@@ -880,7 +926,7 @@ mod tests {
     #[test]
     fn max_log_files_range_is_exactly_the_usize_range() {
         let with =
-            |value: String| format!("scan_roots = [\"/d\"]\n[logging]\nmax_log_files = {value}");
+            |value: String| format!("scan_roots = [\"~/d\"]\n[logging]\nmax_log_files = {value}");
         let count = |text: String| parse(&text).map(|snap| snap.log_max_files).ok();
         assert_eq!(count(with(usize::MAX.to_string())), Some(usize::MAX));
         assert_eq!(count(with((usize::MAX as u128 + 1).to_string())), None);
@@ -888,16 +934,16 @@ mod tests {
 
     #[test]
     fn history_named_like_manifest_or_its_temp_is_rejected() {
-        let text = "scan_roots = [\"/d\"]\n[logging]\nlog_dir = \"/logs\"\nhistory_file = \"/logs/dustoff-log-manifest.json\"";
+        let text = "scan_roots = [\"~/d\"]\n[logging]\nlog_dir = \"~/logs\"\nhistory_file = \"~/logs/dustoff-log-manifest.json\"";
         assert!(parse(text).is_err(), "历史文件不得与清单同名");
-        let text = "scan_roots = [\"/d\"]\n[logging]\nlog_dir = \"/logs\"\nhistory_file = \"/logs/dustoff-log-manifest.json.tmp\"";
+        let text = "scan_roots = [\"~/d\"]\n[logging]\nlog_dir = \"~/logs\"\nhistory_file = \"~/logs/dustoff-log-manifest.json.tmp\"";
         assert!(parse(text).is_err(), "历史文件不得与清单临时文件同名");
     }
 
     #[test]
     fn overflowing_duration_is_rejected() {
         assert!(
-            parse("scan_roots = [\"/d\"]\ndefault_idle_time = \"99999999999999999999y\"").is_err()
+            parse("scan_roots = [\"~/d\"]\ndefault_idle_time = \"99999999999999999999y\"").is_err()
         );
     }
 

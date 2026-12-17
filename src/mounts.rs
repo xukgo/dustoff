@@ -744,7 +744,7 @@ mod tests {
     }
 
     /// 没有挂载快照的平台不比较挂载 ID：本平台实际观察到的值与 0 都不构成不一致。
-    /// 不断言实际观察值的取值范围（卷序列号是否非零不是产品条件）；仅通过目标静态检查，未原生运行。
+    /// 不断言实际观察值的取值范围（卷序列号是否非零不是产品条件）。
     #[test]
     fn non_linux_never_compares_a_snapshot_mount_id() -> TestResult {
         let dir = tempfile::tempdir()?;

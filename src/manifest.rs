@@ -8,7 +8,7 @@
 //!
 //! 对象连续性（修复 L-13）：日志目录锁只协调遵守该锁的进程，清单仍可能被其他程序移走、替换或改写。
 //! 因此每次读取与发布都得到一份[`Stamp`]（对象身份、长度、修改时间），发布前核验路径上的对象仍是它：
-//! 首次缺失时发布用硬链接（目标已存在即失败，不覆盖），已存在时先核验再原子重命名。
+//! 首次发布用 Unix 硬链接或 Windows 禁止覆盖重命名（目标已存在即失败，不覆盖），已存在时先核验再原子重命名。
 //! 核验与重命名之间的极短窗口无法消除（需要同权限进程主动竞争，超出可信本地文件系统边界）；
 //! 正常并发变化与此前已发生的替换都会被拒绝，且不覆盖、不删除不属于本次操作的对象。
 
@@ -434,22 +434,28 @@ fn store_with(
     observe(Stage::Verified);
 
     let published = match expect {
-        // 首次创建：硬链接在目标已存在时失败，不会覆盖后来出现的文件。
-        None => fs::hard_link(&tmp, &path).map_err(|source| {
-            if source.kind() == io::ErrorKind::AlreadyExists {
-                unsafe_at(&path, "清单在发布瞬间被他人创建，不覆盖，不修改".into())
-            } else {
-                LogError::Io {
-                    path: path.clone(),
-                    source,
+        None => {
+            #[cfg(unix)]
+            let result = fs::hard_link(&tmp, &path);
+            #[cfg(windows)]
+            let result = platform::publish_new_manifest(&tmp, &path);
+            result.map_err(|source| {
+                if source.kind() == io::ErrorKind::AlreadyExists {
+                    unsafe_at(&path, "清单在发布瞬间被他人创建，不覆盖，不修改".into())
+                } else {
+                    LogError::Io {
+                        path: path.clone(),
+                        source,
+                    }
                 }
-            }
-        }),
+            })
+        }
         Some(_) => fs::rename(&tmp, &path).map_err(io_at(&path)),
     };
     if let Err(err) = published {
         return Err(discard_own_temp(&tmp, created, Some(stamp), err));
     }
+    #[cfg(unix)]
     if expect.is_none() {
         // 硬链接发布后临时名称仍在：核验它仍是本次的对象再移除，否则保留。
         let removed = verify_temp_links(&tmp, stamp)
@@ -495,6 +501,7 @@ fn verify_temp(tmp: &Path, stamp: Stamp) -> Result<(), LogError> {
 }
 
 /// 硬链接发布后，临时名称与清单是同一对象（链接数为 2）。
+#[cfg(unix)]
 fn verify_temp_links(tmp: &Path, stamp: Stamp) -> Result<(), LogError> {
     let meta = platform::symlink_meta_opt(tmp)
         .map_err(|source| LogError::Io {
@@ -720,6 +727,62 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn first_publication_preserves_identity_on_long_windows_paths() -> TestResult {
+        use std::os::windows::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir
+            .path()
+            .join("构建日志".repeat(32))
+            .join("manifest".repeat(16));
+        fs::create_dir_all(&root)?;
+        assert!(manifest_path(&root).as_os_str().encode_wide().count() > 260);
+        let mut before = None;
+        let first = store_with(&root, &Manifest::new(), None, &mut |stage| {
+            if stage == Stage::Verified {
+                before = Some(platform::identity_at(&root.join(TMP_NAME)));
+            }
+        })?;
+        assert_eq!(before.ok_or("缺少发布前身份")??, first.id);
+        assert_no_temp(&root);
+        let next = store(&root, &Manifest::new(), Some(first))?;
+        assert_eq!(load(&root, &[])?.ok_or("清单缺失")?.stamp, next);
+        assert_no_temp(&root);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn first_publication_stops_on_windows_sharing_conflict() -> TestResult {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = tempfile::tempdir()?;
+        let tmp = dir.path().join(TMP_NAME);
+        let mut held = None;
+        let result = store_with(dir.path(), &Manifest::new(), None, &mut |stage| {
+            if stage == Stage::Verified {
+                held = Some(
+                    OpenOptions::new()
+                        .read(true)
+                        .share_mode(FILE_SHARE_READ)
+                        .open(&tmp),
+                );
+            }
+        });
+        let handle = held.ok_or("未执行占用夹具")??;
+        let err = result.err().ok_or("共享冲突应阻止发布")?;
+        assert!(reason(&err).contains("临时文件也无法删除"), "{err}");
+        assert!(platform::symlink_meta_opt(&manifest_path(dir.path()))?.is_none());
+        assert_eq!(
+            platform::identity_of_file(&handle)?,
+            platform::identity_at(&tmp)?
+        );
+        Ok(())
+    }
+
     #[test]
     fn first_publication_never_overwrites_a_file_that_appeared_after_absence_was_observed()
     -> TestResult {
@@ -736,7 +799,7 @@ mod tests {
 
     #[test]
     fn first_publication_is_atomic_against_a_file_created_just_before_publishing() -> TestResult {
-        // 核验之后、发布之前目标被抢先创建：硬链接发布失败，不覆盖。
+        // 核验之后、发布之前目标被抢先创建：首次发布失败，不覆盖。
         let dir = tempfile::tempdir()?;
         let target = manifest_path(dir.path());
         let err = store_with(dir.path(), &Manifest::new(), None, &mut |stage| {

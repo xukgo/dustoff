@@ -38,6 +38,8 @@
 | 拟升级的上游版本改变产物映射或新增目录读取 | 按[发现依赖](../engineering/build-and-release.md#项目发现依赖)复核差异 | 未完成复审不切换版本，新增建议不自动获得删除授权 |
 | 上游新增一个未许可路径，内部有普通子项目，无自定义命中或其他保护 | 比较升级前后的发现结果 | 新建议不产生内置候选，子项目仍可发现 |
 | 两个项目类型均建议 build，仅一个类型有许可 | 分别扫描两个单类型项目 | 只有获许可的组合产生内置候选 |
+| 外层 SBT 的 project/target 或 React Native 的 android/build 默认关闭，内层 Cargo 或 CMake 证据有效 | 单根预演，再单列内层根并交换顺序，另测绑定别名 | 冲突目录只报告一次未许可，不列为候选，仍发现内部普通子项目 |
+| 上述内层项目首条规则精确命中，SBT 覆盖 20 天、Cargo 覆盖 1 天，产物闲置 10 天 | 先继承阈值，再显式设置 2 天，分别加入标记、占用构建锁或使证据路径不安全 | 继承 20 天时跳过，显式 2 天时只列一次且不再报告未许可。标记与锁仍保护，证据故障不得授权 |
 | 假设外层项目的 android/build 已获许可，内层项目也命中同一路径 | 所有安全条件满足且已过期时预演 | 该路径只列出一次 |
 | 同一多级路径的 android 分别为豁免项目、排除目录、链接、Junction 或无法核验的目录 | 尝试经外层映射清理 | 均不得删除 build，不得进入受保护或无法核验的分支 |
 
@@ -323,6 +325,7 @@
 | 首个进程持有单实例锁 | 分别启动第二个 run 和 daemon 轮次，再释放后重试 | 竞争时非阻塞跳过，run 正常退出，daemon 保持调度，释放后可以重新取得 |
 | 共享默认数据目录的 daemon 正在清理，另一配置指定不同根和历史文件 | 分别启动 run 和预演，待首轮结束再试 | 两次竞争均跳过，等待期可取得原锁，锁文件保留。原锁不可访问时不切换位置 |
 | Cargo 实际持有共享或排他构建锁，其他检查均满足 | 在持锁期间探测，再于释放后重新评估 | 竞争可被识别并阻止清理，释放后不因锁文件仍存在而误判占用 |
+| Windows 一个候选的 `.cargo-lock` 拒绝共享读取，另有独立合格候选 | 持有句柄预演，关闭后再预演 | 首轮退出 2，仅独立候选计量，不误报锁占用。释放后两者可评估，产物树不变，无历史 |
 | 锁文件权限不足导致无法按所需模式打开 | 尝试探测 | 明确报告访问失败，不修改权限、不执行删除、不误报锁竞争 |
 | 平台无法执行规定的路径约束或对象身份核验 | 触发真实清理 | 拒绝受影响的修改，不回退到仅按路径递归删除 |
 
@@ -332,6 +335,8 @@
 
 | 条件 | 动作 | 预期结果 |
 | --- | --- | --- |
+| Windows 普通扫描根下 Unicode 项目路径超过 260 个 UTF-16 码元 | 预演过期 Cargo 产物 | 完整路径、类型及估算正确，产物不变，无历史 |
+| 两个 NTFS 卷各有同名项目，记录实测卷序列号 | 交换两个独立根顺序，单独排除其一，再只授权另一根并通过 Junction 指向前者 | 双根分别计量且与顺序无关，排除或仅经 Junction 可达的项目不计入 |
 | 从沙箱启动并显式传入相对配置路径 conf/config.toml | 用 init 创建并填入合法扫描根，分别用 run、history 和 daemon 读取，原位置替换保存后触发重载 | 均定位到启动目录下同一位置，重载读取替换后的内容 |
 | 四类配置路径均以独立的 ~ 开头 | 分别在主目录可确定和无法确定时加载 | 前者均指向当前用户主目录下对应位置，后者整份失败，不丢弃排除项 |
 | 扫描根列表为空，或有效根之外另有空字符串根或空字符串排除项 | 分别启动 run 和重载 daemon | 指明错误位置，run 非零退出，重载不发布快照且暂停清理 |
@@ -461,6 +466,7 @@
 | A 已完成，结果日志失败，历史可写 | 检查历史与 B | A 按实际成功状态追加一次，B 不执行，run 返回 1 |
 | 日志与历史同时失败 | 检查诊断与退出 | 分别报告日志故障与审计缺口，不重放删除，不再处理 B |
 | daemon 日志故障，等待期间修复并新增排除项 | 等待下次唤醒 | 正常间隔后重载并确认日志恢复，重新发现并遵守新排除项 |
+| Linux 沙箱活动日志首次同步、追加或已登记旧日志清退分别返回 EIO | 按路径注入系统调用错误，核对轨迹、预演输出及重启状态 | 预演告警且继续，退出 0。同步失败不提交身份，追加失败不继续写入，清退失败保留文件与记录供下次核验 |
 | 两把轮次锁均已取得，仅文件日志不可写，保护范围清晰 | 预演 | stderr 提示，正常展示结果，返回 0，不删除、不追加历史 |
 | 最后一项历史已成功，轮末汇总日志失败 | 结束真实 run | 保留已追加历史，报告日志失败并返回 1 |
 
@@ -578,7 +584,7 @@
 
 ## 运行日志归属与轮转
 
-按[运行日志归属与轮转](observability.md#运行日志归属与轮转)在临时沙箱验证。以下条件在 Linux 沙箱执行；Windows 的硬链接不覆盖、重命名替换与目录同步语义待原生验证。
+按[运行日志归属与轮转](observability.md#运行日志归属与轮转)在临时沙箱验证。以下条件在 Linux 沙箱执行；Windows 首次发布、替换与共享冲突见[第四轮修复验收表](#第四轮修复验收表)，目录同步仍为已知缺口。
 
 | 条件 | 动作 | 预期结果 |
 | --- | --- | --- |
@@ -591,6 +597,7 @@
 | 清单内容损坏、版本未知、含未知字段或含路径字段 | 运行预演 | 降级报告原因，清单字节不变，不访问清单引用之外的任何路径 |
 | 清单为硬链接或链接数异常 | 运行预演 | 降级报告原因，不读写清单及其另一名称 |
 | 已登记的轮转文件被增加第二个硬链接 | 触发清退 | 不删除任何名称，移除该记录 |
+| 保留归属头和清单，将活动日志与清单一起复制到另一设备 | 新进程使用复制后的日志目录预演 | 拒绝接管，报告登记对象不符，清单和日志字节均不变 |
 | 清单临时文件被预先占用 | 触发轮转 | 清单写入失败并停止写入，临时文件内容不变，活动日志不变 |
 | 轮转后活动日志路径变为目录 | 重新打开写入 | 不跟随、不覆盖，记录故障，预演继续并报告 |
 | 保留数量大幅下调（例如 30 调为 1） | 运行预演 | 只删除已登记的最旧记录，其余已登记文件保留，无关文件不变 |
@@ -642,7 +649,7 @@
 | L-08 | 历史文件是日志目录外的符号链接，指向已登记的轮转文件，并调低保留数 | 退出码 1，拒绝于任何锁与日志副作用之前；`.1`、链接、清单、日志目录字节全部不变，重启后同样 | `run_log_ownership` 的 `l08_history_leaf_link_*` |
 | L-08 | 多级末端链接链；多级父目录别名指向已登记、未来编号、活动日志；指向未登记同名文件 | 同上 | `l08_link_chains_*`、`l08_link_to_an_unregistered_*` |
 | L-08 | 历史链接指向日志目录外的普通文件 | 正常通过，预演不写历史，按保留数清退 | `l08_independent_history_link_*` |
-| L-08 | 配置文件为末端链接指向运行日志；Windows 名称大小写 | 冲突；折叠后相同（仅判定函数在 Linux 测试，原生未验证） | `config` 单元 `config_leaf_link_*`、`windows_names_*` |
+| L-08 | 配置文件为末端链接指向运行日志；Windows 名称大小写 | 冲突；折叠后相同，拒绝预演且不改写冲突文件 | `config` 单元 `config_leaf_link_*`、`windows_names_*` |
 | L-08 | 持锁后已登记的封存文件与保留的历史链接是同一对象 | 整体降级，不清退，历史链接不悬空 | `runlog` 单元 `registered_objects_sharing_*` |
 | L-09 A | 候选就是经绑定挂载到达的独立扫描根（两种根顺序） | 不作为候选，0 B | `bind_mount_roots` 的 `candidate_that_is_an_independent_root_*` |
 | L-09 B | 父候选内部目录是经绑定挂载到达的独立根（两种根顺序） | 保留该子树，选择性清理，不计量受保护文件 | `independent_root_inside_a_candidate_*` |
@@ -675,8 +682,10 @@
 | L-13 | 运行期间原清单被改名保存、原位写入另一普通文件（独立脚本 live，端到端），随后轮转 | 退出 0 且告警；他人的文件字节不变，原清单未被触碰，没有产生轮转，无残留临时文件 | `run_log_ownership` 的 `l13_manifest_replaced_while_running_*`；`runlog` 单元 `rotation_does_not_overwrite_a_manifest_replaced_while_running`（含重启后降级且不改动他人文件） |
 | L-13 | 清单被移走；被原地截断或改写 | 不在原位重建；不覆盖被改写的内容；粘性故障 | `l13_manifest_moved_away_or_rewritten_*`；`runlog` 单元 `rotation_does_not_recreate_*`、`rotation_does_not_overwrite_a_manifest_rewritten_in_place` |
 | L-13 | 清单变为多硬链接对象、目录、符号链接；同一对象原地截断、同长度改写并改变修改时间 | 拒绝替换，不跟随，不覆盖 | `manifest` 单元 `a_manifest_replaced_by_*`、`in_place_truncation_*`；`runlog` 单元 `rotation_does_not_replace_a_manifest_that_became_*` |
-| L-13 | 首次创建前目标被抢先创建；核验之后、发布之前被抢先创建 | 不覆盖后来出现的文件；硬链接发布失败，临时文件仍属本次时被清理 | `manifest` 单元 `first_publication_never_overwrites_*`、`first_publication_is_atomic_*` |
+| L-13 | 首次创建前目标被抢先创建；核验之后、发布之前被抢先创建 | 不覆盖后来出现的文件；Linux 硬链接或 Windows 禁止覆盖重命名失败，临时文件仍属本次且可移除时被清理 | `manifest` 单元 `first_publication_never_overwrites_*`、`first_publication_is_atomic_*` |
 | L-13 | 临时文件在发布前被替换；在失败清理前被替换；留有不属于本次的临时文件 | 不发布、不删除他人对象，原样保留并说明；仍属本次的失败清理会删除 | `manifest` 单元 `a_temporary_file_replaced_before_publishing_*`、`a_failed_publication_removes_only_its_own_temporary_file`、`a_leftover_temporary_file_*`（测试接缝 `store_with`） |
+| L-13 | Windows 超过 260 个 UTF-16 码元的 Unicode 清单路径，首次发布后立即替换 | 首次发布保留临时对象身份，单链接，临时名消失。后续替换可读回一致证据 | `manifest` 单元 `first_publication_preserves_identity_on_long_windows_paths` |
+| L-13 | Windows 最后核验后持有禁止删除共享的临时文件句柄 | 首次发布失败，目标仍缺失。清理失败须报告并保留原临时对象，不重试 | `manifest` 单元 `first_publication_stops_on_windows_sharing_conflict` |
 | L-13 | 无外部干预：连续多次发布、连续轮转与清退；端到端同场景 | 每次发布以上一次的对象证据为预期并更新；正常轮转，清单登记 | `manifest` 单元 `first_publication_and_consecutive_publications_*`；`runlog` 单元 `normal_rotation_and_retention_*`；`l13_without_interference_*` |
 | L-13 补充 | 轮转后实际写入的是新对象，该对象在首次追加前失去归属头 | 不追加；旧对象已正常封存 | `runlog` 单元 `the_object_appended_after_rotation_is_verified_*`（测试接缝 `append` 的观察点） |
 | L-14 | 独立脚本 exclude、marked、marked-reverse、direct、control、deep、subdir，无兄弟与有兄弟两种布局 | 受保护项目不列为候选，不计入释放量；control 为正常候选；兄弟项目照常 | `bind_mount_roots` 的 `protection_is_the_same_from_either_side_*` |
@@ -712,7 +721,7 @@
 
 | 编号 | 场景 | 期望 | 验证 |
 | --- | --- | --- | --- |
-| L-19 | 没有挂载快照的平台（非 Linux），普通扫描根，没有 Junction 与别名（Linux 等价用例显式使用非零的实际观察值；不把卷序列号非零当作产品条件） | 扫描根正常进入；候选、类型与预计释放量正确；退出码 0；不出现“挂载信息不一致”；产物的目录项、文件内容、长度、修改时间与只读属性不变；不写入历史 | Windows 原生条件：`windows_reparse` 的 `an_ordinary_scan_root_is_entered_*`、`mounts` 的非 Linux 单元（仅通过目标静态检查，原生未执行）；Linux 上走同一条公共发现与评估路径的等价用例：`discovery` 单元 `a_platform_without_a_mount_snapshot_scans_*`；隔离副本对照（非 Linux 的 `MountView` 实现）见[测试追踪](../testing/traceability.md#对照场景与修复回归) |
+| L-19 | 没有挂载快照的平台（非 Linux），普通扫描根，没有 Junction 与别名（Linux 等价用例显式使用非零的实际观察值；不把卷序列号非零当作产品条件） | 扫描根正常进入；候选、类型与预计释放量正确；退出码 0；不出现“挂载信息不一致”；产物的目录项、文件内容、长度、修改时间与只读属性不变；不写入历史 | Windows 原生条件：`windows_reparse` 的 `an_ordinary_scan_root_is_entered_*`、`mounts` 的非 Linux 单元；Linux 上走同一条公共发现与评估路径的等价用例：`discovery` 单元 `a_platform_without_a_mount_snapshot_scans_*`；隔离副本对照（非 Linux 的 `MountView` 实现）见[测试追踪](../testing/traceability.md#对照场景与修复回归) |
 | L-19 | Linux，没有别名，快照挂载 ID 与实际一致 | 正常扫描 | `discovery` 单元 `a_linux_root_without_aliases_*` 的一致分支；既有全部用例 |
 | L-19 | Linux，没有别名，快照挂载 ID 与实际不一致 | 仅该根局部故障（退出码 2）、不遍历；另一个根保留结果 | `discovery` 单元 `a_linux_root_without_aliases_*`；`runner` 单元 `a_mount_id_mismatch_is_a_local_failure_even_when_there_are_no_aliases`；`mounts` 单元 `a_linux_snapshot_always_carries_a_mount_id_*` |
 | L-19 | Linux，有别名且不一致；有效的受保护别名；快照不可得；快照损坏；单根映射失败 | 局部故障；按策略剪枝；整体失败（1）；整体失败（1）；局部故障（2）且另一个根独立 | 既有用例，期望不变：`an_unmappable_scan_root_*`、`a_protected_alias_prunes_*`、`runner` 的 `one_unmappable_root_*`、`an_unreadable_snapshot_*`、`an_unparseable_snapshot_*` |

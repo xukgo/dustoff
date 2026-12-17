@@ -603,7 +603,7 @@ mod tests {
         crate::config::parse_snapshot(
             text,
             PathBuf::from("/c/config.toml"),
-            Some(Path::new("/h")),
+            Some(Path::new(if cfg!(windows) { "C:/h" } else { "/h" })),
             PathBuf::from("/d"),
         )
     }
@@ -625,7 +625,7 @@ mod tests {
     fn threshold_inheritance_follows_the_confirmed_order() -> Result<(), crate::config::ConfigError>
     {
         let snap = snapshot(
-            "scan_roots = [\"/s\"]\ndefault_idle_time = \"72h\"\n[type_overrides]\ncargo = \"168h\"\nnode = \"24h\"\n",
+            "scan_roots = [\"~/s\"]\ndefault_idle_time = \"72h\"\n[type_overrides]\ncargo = \"168h\"\nnode = \"24h\"\n",
         )?;
         let hours = |h: u64| Duration::from_secs(h * 3600);
         assert_eq!(

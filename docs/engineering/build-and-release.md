@@ -69,13 +69,13 @@
 
 ## Windows 只读观察依赖与交叉检查
 
-维护者已批准 Windows 只读观察所需的 `windows-sys`，仅用于身份、链接数与重解析点的只读查询，不授权删除或属性修改；2026-12-16 另确认其 `Win32_Security_Cryptography` 特性仅用于 `BCryptGenRandom`（归属令牌随机源），不扩大其他 API 的使用范围，`rustix` 同理仅启用 `rand`。依赖只在 Windows 目标下引入，Linux 构建图不含该依赖。`unsafe` 仅位于平台访问模块的 FFI 段，每个调用紧邻 `SAFETY` 注释并由 `#[expect(unsafe_code)]` 标明范围。
+维护者批准的 `windows-sys` 用途为身份、链接数与重解析点只读查询、`BCryptGenRandom` 归属令牌随机源，以及 2026-12-17 批准的[清单首次发布](../design/observability.md#清单写入协议)。仅该发布可调用 `MoveFileExW`（标志为 0），沿用现有特性，不授权产物删除或属性修改。依赖只在 Windows 目标下引入，Linux 构建图不含该依赖。`unsafe` 仅位于平台访问模块的 FFI 段，每个调用紧邻 `SAFETY` 注释并由 `#[expect(unsafe_code)]` 标明范围。
 
 ### 依赖与特性
 
 | 依赖 | 版本与约束 | 许可证 | 声明 MSRV | 启用特性 | 用途 |
 | --- | --- | --- | --- | --- | --- |
-| windows-sys | 0.101.0（Cargo.toml 声明，锁文件固定） | MIT OR Apache-2.0 | 1.85 | Win32_Foundation、Win32_Security_Cryptography、Win32_Storage_FileSystem、Win32_System_SystemServices | 句柄身份（GetFileInformationByHandle）、链接数、reparse 标签（GetFileInformationByHandleEx）；`Win32_Security_Cryptography` 仅用于 `BCryptGenRandom` 取得归属令牌随机数（2026-12-16 维护者批准归属头，未新增 crate） |
+| windows-sys | 0.101.0（Cargo.toml 声明，锁文件固定） | MIT OR Apache-2.0 | 1.85 | Win32_Foundation、Win32_Security_Cryptography、Win32_Storage_FileSystem、Win32_System_SystemServices | 句柄身份（GetFileInformationByHandle）、链接数、reparse 标签（GetFileInformationByHandleEx）、首次发布清单（MoveFileExW）；`Win32_Security_Cryptography` 仅用于 `BCryptGenRandom` 取得归属令牌随机数（2026-12-16 维护者批准归属头，未新增 crate） |
 | rustix（仅 Linux） | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 1.65 | fs、rand | `rand` 仅用于 `getrandom` 取得归属令牌随机数，未新增 crate，锁文件无新增包 |
 
 ### 交叉检查命令
@@ -84,14 +84,16 @@
 | --- | --- | --- |
 | 交叉编译检查 | `cargo +1.94.0 check --locked --all-targets --target x86_64-pc-windows-gnu` | 通过 |
 | 交叉 clippy | `cargo +1.94.0 clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings` | 通过 |
-| 交叉测试构建与运行 | `cargo +1.94.0 test --locked --target x86_64-pc-windows-gnu` | 未执行：本机缺 `x86_64-w64-mingw32-dlltool` 与 mingw-w64 链接器，也没有 wine |
+| 交叉测试构建 | `cargo +1.94.0 test --locked --target x86_64-pc-windows-gnu --bin dustoff --test windows_reparse --no-run` | 1.94.0 与 1.90.0 均通过，原生执行见下文 |
 
 Windows 目标图中同时存在 windows-sys 0.61.2，由 tracing-subscriber（经 nu-ansi-term）、tempfile 与 winapi-util 传递引入，属上游依赖，并非本项目直接选型。
 
-`tests/windows_reparse.rs` 是仅在 Windows 编译的原生条件测试（Junction 保留入口、候选本身为 Junction、不穿越 Junction），本机只能做目标静态检查（`check` 与 `clippy` 通过），从未在原生 Windows 运行，不得记为通过。
+Windows 原生复核使用 MinGW 交叉构建，集成测试编译时将 CARGO_BIN_EXE_dustoff 指向同目录的 dustoff.exe。传输后核对 SHA-256，将工作目录、临时目录、用户环境指向 NTFS 沙箱，串行运行同版测试。`windows_reparse` 的真实构建用例要求 Windows 原生 Cargo、rustc 和链接器可用。将 `CARGO`、`RUSTC` 指向同版工具，将 `CARGO_HOME` 和构建输出隔离在沙箱中。共用夹具 `tests/common/cargo_build.rs` 运行无依赖的 `cargo build --offline`，通过就绪和释放文件同步。结果见[测试追踪](../testing/traceability.md#检查执行结果)。
+
+日志故障用例（`tests/run_log_ownership.rs`）需要 Linux `strace` 支持 `-P` 路径过滤、`-yy` 文件描述符解码及 `inject` 系统调用故障注入。跨设备用例另需 `unshare -Urm`、私有 tmpfs、`stat`、`cp` 和 `cmp`，不能挂载时不得记为通过。
 
 访问顺序测试（`tests/access_trace.rs`）用 `strace -f -e trace=%file` 记录真实系统调用轨迹，要求 `strace` 可用且允许跟踪自己的子进程；缺失时用例失败而不是跳过。挂载测试（`tests/bind_mount_roots.rs`、`tests/verification_gaps.rs`）要求 `unshare -Urm` 可用，别名保护用例另需能在命名空间内 `mount --bind` 与 `mount -t tmpfs`。“mountinfo 不可读”的失败语义只用进程内合成快照验证；在真实命名空间中覆盖 `/proc/self/mountinfo` 的端到端用例未执行（见[验证](../design/verification.md#第三轮复审修复验收)的未验证项）。
 
 访问边界类测试依赖权限屏障（mode 000 的目录）：须以非 root 用户运行，以 root 运行时这些用例会失败而不是静默通过。
 
-交叉编译与静态检查通过不构成 Windows 行为验证。Windows 行为须在原生环境执行 `cargo test --locked`，或在具备 mingw-w64 与 wine 的环境执行交叉测试后方可记为通过。
+交叉编译与静态检查通过不构成 Windows 行为验证。Windows 行为须在原生环境执行 `cargo test --locked` 或运行同版锁定依赖交叉构建的测试程序，或在具备 mingw-w64 与 wine 的环境执行交叉测试后方可记为通过。

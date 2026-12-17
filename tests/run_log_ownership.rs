@@ -1356,3 +1356,132 @@ fn l13_without_interference_the_same_scenario_rotates_and_updates_the_manifest()
     assert!(!rotated_seqs(&logs)?.is_empty(), "输出量应触发至少一次轮转");
     Ok(())
 }
+
+/// 只向指定日志路径的第一次目标调用注入 EIO，并核对实际命中的系统调用。
+fn fail_log_call(sandbox: &Sandbox, name: &str, syscall: &str) -> TestResult {
+    let trace = sandbox.root().join("fault.trace");
+    let output = Command::new("strace")
+        .args(["-yy", "-P"])
+        .arg(sandbox.log_dir().join(name))
+        .arg("-e")
+        .arg(format!("trace={syscall}"))
+        .arg("-e")
+        .arg(format!("inject={syscall}:error=EIO:when=1"))
+        .arg("-o")
+        .arg(&trace)
+        .arg(env!("CARGO_BIN_EXE_dustoff"))
+        .env("HOME", sandbox.home())
+        .env("XDG_CONFIG_HOME", sandbox.home().join(".config"))
+        .arg("-c")
+        .arg(sandbox.config())
+        .args(["run", "--dry-run"])
+        .current_dir(sandbox.root())
+        .output()?;
+    let (out, err) = text(&output);
+    let calls = fs::read_to_string(trace)?;
+    assert_eq!(code(&output), 0, "{out}{err}{calls}");
+    assert!(
+        calls.lines().any(|line| line.starts_with(syscall)
+            && line.contains(name)
+            && line.contains("EIO")
+            && line.contains("INJECTED")),
+        "{calls}"
+    );
+    assert!(
+        err.contains("运行日志") && err.contains("os error 5"),
+        "{err}"
+    );
+    assert!(out.contains("候选 0 个"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn log_sync_failure_leaves_only_the_claim_for_recovery() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    config_with(&sandbox, "2")?;
+    let logs = sandbox.log_dir();
+    fail_log_call(&sandbox, ACTIVE, "fsync")?;
+    let claim = manifest_value(&logs)?;
+    assert!(claim["active"]["ino"].is_null());
+    let header = fs::read(logs.join(ACTIVE))?;
+    assert_eq!(header.len(), 55);
+    assert!(!run_ok(&sandbox)?.contains("运行日志不可用"));
+    let recovered = manifest_value(&logs)?;
+    assert_eq!(claim["active"]["token"], recovered["active"]["token"]);
+    assert_eq!(recovered["active"]["ino"], identity(&logs.join(ACTIVE))?.1);
+    let bytes = fs::read(logs.join(ACTIVE))?;
+    assert!(bytes.starts_with(&header) && bytes.len() > header.len());
+    Ok(())
+}
+
+#[test]
+fn log_append_failure_does_not_change_the_registered_log() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    init_with_one_run(&sandbox, "2")?;
+    let before = snapshot(&sandbox.log_dir())?;
+    fail_log_call(&sandbox, ACTIVE, "write")?;
+    assert_eq!(snapshot(&sandbox.log_dir())?, before);
+    Ok(())
+}
+
+#[test]
+fn failed_retirement_retains_file_and_record_until_next_start() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    init_with_one_run(&sandbox, "2")?;
+    rotate_once(&sandbox)?;
+    rotate_once(&sandbox)?;
+    let logs = sandbox.log_dir();
+    assert_eq!(manifest_rotated(&logs)?, vec![1, 2]);
+    let before = snapshot(&logs)?;
+    config_with(&sandbox, "1")?;
+    fail_log_call(&sandbox, "dustoff.log.1", "unlink")?;
+    assert_eq!(snapshot(&logs)?, before);
+    run_ok(&sandbox)?;
+    assert_eq!(manifest_rotated(&logs)?, vec![2]);
+    assert_eq!(rotated_seqs(&logs)?, vec![2]);
+    Ok(())
+}
+
+#[test]
+fn a_manifest_copied_with_its_active_log_to_another_device_is_refused() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    init_with_one_run(&sandbox, "2")?;
+    let logs = sandbox.log_dir();
+    let other = sandbox.root().join("other");
+    fs::create_dir(&other)?;
+    sandbox.write_config(
+        "scan_roots = [\"{root}/projects\"]\n[logging]\nlog_dir = \"{root}/other\"\n",
+    )?;
+    // 挂载仅对该测试子进程可见。复用真实令牌和内容，在不同设备上重新建立文件。
+    let output = Command::new("unshare")
+        .args([
+            "-Urm",
+            "sh",
+            "-ec",
+            r#"
+        mount -t tmpfs tmpfs "$1"
+        test "$(stat -c %d "$1")" != "$(stat -c %d "$2")"
+        cp -p "$2/dustoff.log" "$2/dustoff-log-manifest.json" "$1/"
+        "$3" -c "$4" run --dry-run
+        cmp "$1/dustoff.log" "$2/dustoff.log"
+        cmp "$1/dustoff-log-manifest.json" "$2/dustoff-log-manifest.json"
+        "#,
+            "sh",
+        ])
+        .arg(&other)
+        .arg(&logs)
+        .arg(env!("CARGO_BIN_EXE_dustoff"))
+        .arg(sandbox.config())
+        .env("HOME", sandbox.home())
+        .env("XDG_CONFIG_HOME", sandbox.home().join(".config"))
+        .current_dir(sandbox.root())
+        .output()?;
+    let (out, err) = text(&output);
+    assert_eq!(code(&output), 0, "{out}{err}");
+    assert!(
+        err.contains("运行日志不可用") && err.contains("活动日志已不再是清单登记的对象"),
+        "{err}"
+    );
+    assert!(out.contains("候选 0 个"), "{out}");
+    Ok(())
+}

@@ -1018,3 +1018,32 @@ fn assert_mixed_two_candidates(output: &Output) -> TestResult {
     assert_eq!(code(output), 0, "{stdout}{stderr}");
     Ok(())
 }
+
+#[test]
+fn cross_project_denial_reaches_an_independent_bind_alias_in_both_orders() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let root = sandbox.projects();
+    let project = root.join("project");
+    let alias = sandbox.root().join("alias");
+    fs::create_dir(&alias)?;
+    fs::write(root.join("build.sbt"), b"")?;
+    cargo_project(&project)?;
+    cargo_project(&project.join("target/nested"))?;
+    age_tree(&root, 10)?;
+    let before = snapshot(&root)?;
+    for roots in [[alias.clone(), root.clone()], [root.clone(), alias.clone()]] {
+        write_config(&sandbox, &roots, &[])?;
+        let output = in_namespace(&sandbox, r#"mount --bind "$1" "$2""#, &[&project, &alias])?;
+        let (out, err) = text(&output);
+        assert_eq!(code(&output), 0, "{out}{err}");
+        assert!(
+            out.contains("候选 1 个 | 可清理 1 个")
+                && out.contains("[未许可]")
+                && out.lines().any(|line| line.starts_with("可清理")
+                    && line.ends_with("alias/target/nested/target")),
+            "{out}"
+        );
+        assert_eq!(snapshot(&root)?, before);
+    }
+    Ok(())
+}

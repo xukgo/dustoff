@@ -38,7 +38,7 @@ pub struct Candidate {
     pub project_root: PathBuf,
     pub path: PathBuf,
     pub source: Source,
-    /// 归属的规范类型键：内置候选为产生建议的类型；自定义候选为所属项目全部已识别类型。
+    /// 归属为全部建议类型；没有内置建议时才回退到项目已识别类型。
     pub owners: Vec<&'static str>,
     /// 类型展示名：内置为上游类型名，自定义为规则名。
     pub type_label: String,
@@ -69,6 +69,24 @@ pub struct DiscoveryReport {
     /// 位置无法核实的扫描根（沿途为链接、连接点或无法读取）。其真实位置未知，
     /// 无法证明它不在某个候选的范围内，因此发现结束时保守停止全部候选（见 [`discover`]）。
     unverified: Vec<PathBuf>,
+    /// 多级建议与直接子目录的策略可来自不同扫描入口，按目录对象关联。
+    closed: BTreeMap<FileIdentity, Closed>,
+    pending: Vec<Pending>,
+}
+
+#[derive(Debug)]
+struct Closed {
+    path: PathBuf,
+    owners: Vec<&'static str>,
+    wildcard: bool,
+}
+
+#[derive(Debug)]
+struct Pending {
+    candidate: Candidate,
+    mount: u64,
+    exact: bool,
+    has_suggestion: bool,
 }
 
 impl DiscoveryReport {
@@ -90,10 +108,72 @@ pub fn discover(guard: &Guard) -> DiscoveryReport {
     for root in &guard.config().scan_roots {
         discover_root(guard, root, &mut report);
     }
+    merge_projects(guard, &mut report);
     stop_candidates_for_unverified_roots(&mut report);
     dedupe(&mut report);
     report.candidates.sort_by(|a, b| a.path.cmp(&b.path));
     report
+}
+
+/// 独立根可能先于外层项目到达。被关闭建议否决的临时候选恢复普通发现，
+/// 每个只恢复一次。新分支也可能带来建议，因此最后再合并精确规则的阈值归属。
+fn merge_projects(guard: &Guard, report: &mut DiscoveryReport) {
+    loop {
+        let mut resume = Vec::new();
+        report.pending.retain(|item| {
+            let c = &item.candidate;
+            if !item.exact && report.closed.contains_key(&c.path_id) {
+                resume.push((c.path.clone(), c.path_id, item.mount));
+                false
+            } else {
+                true
+            }
+        });
+        if resume.is_empty() {
+            break;
+        }
+        for (path, id, mount) in resume {
+            match guard.gate(&path) {
+                Gate::Pruned(hit) => report.push(&path, IssueKind::Pruned, hit.why),
+                Gate::Open
+                    if candidate_identity(&path) == Ok(Some(id))
+                        && platform::mount_id(&path).ok() == Some(mount) =>
+                {
+                    walk(guard, &path, mount, report)
+                }
+                _ => report.push(
+                    &path,
+                    IssueKind::Error,
+                    "恢复发现时无法核实目录身份或挂载边界",
+                ),
+            }
+        }
+    }
+    let mut authorized = BTreeSet::new();
+    for mut item in std::mem::take(&mut report.pending) {
+        let candidate = &mut item.candidate;
+        if let Some(closed) = report.closed.get(&candidate.path_id) {
+            authorized.insert(candidate.path_id);
+            if !item.has_suggestion {
+                candidate.owners.clear();
+            }
+            candidate.owners = unique_keys(candidate.owners.iter().chain(&closed.owners).copied());
+        }
+        report.candidates.push(item.candidate);
+    }
+    for (id, closed) in std::mem::take(&mut report.closed) {
+        if !authorized.contains(&id) {
+            report.push(
+                &closed.path,
+                IssueKind::Unlicensed,
+                if closed.wildcard {
+                    "内置未获默认许可，自定义仅通配命中，需精确名称授权"
+                } else {
+                    "内置建议未获默认许可，且无精确自定义规则授权"
+                },
+            );
+        }
+    }
 }
 
 /// 存在位置无法核实的扫描根时，保守停止全部候选：该根可能位于任一候选内部，
@@ -228,8 +308,9 @@ fn walk(guard: &Guard, dir: &Path, mount: u64, report: &mut DiscoveryReport) {
 
     let types = project::detect(&entries);
     let decided = decide(guard, dir, mount, &entries, &types, report);
-    let decided_paths: BTreeSet<PathBuf> = decided.iter().map(|c| c.path.clone()).collect();
-    report.candidates.extend(decided);
+    let decided_paths: BTreeSet<PathBuf> =
+        decided.iter().map(|c| c.candidate.path.clone()).collect();
+    report.pending.extend(decided);
 
     for entry in entries.iter().filter(|e| e.kind == EntryKind::Dir) {
         let child = dir.join(&entry.name);
@@ -292,7 +373,7 @@ fn decide(
     entries: &[EntryInfo],
     types: &[ProjectType],
     report: &mut DiscoveryReport,
-) -> Vec<Candidate> {
+) -> Vec<Pending> {
     let snap = guard.config();
     let project_id = match identity_of_dir(dir) {
         Ok(id) => id,
@@ -428,56 +509,49 @@ fn decide(
         let has_suggestion = !merged.suggestions.is_empty();
         let owners_from_suggestions = unique_keys(merged.suggestions.iter().map(|s| s.key));
 
-        if let Some((index, kind)) = merged.custom {
-            if has_suggestion && !all_licensed && kind == MatchKind::Wild {
-                report.push(
-                    &path,
-                    IssueKind::Unlicensed,
-                    "内置未获默认许可，自定义仅通配命中，需精确名称授权",
-                );
-                continue;
-            }
+        // 现有矩阵中多级建议全部关闭。不能在外层项目就丢弃这份约束。
+        if !all_licensed {
+            let closed = report.closed.entry(path_id).or_insert_with(|| Closed {
+                path: path.clone(),
+                owners: Vec::new(),
+                wildcard: false,
+            });
+            closed.owners.extend(&owners_from_suggestions);
+        }
+        let exact = matches!(merged.custom, Some((_, MatchKind::Exact)));
+        if let Some(closed) = report.closed.get_mut(&path_id)
+            && !exact
+        {
+            closed.wildcard |= merged.custom.is_some();
+            continue;
+        }
+        let (source, type_label, rule_idle) = if let Some((index, _)) = merged.custom {
             let rule = &snap.custom_rules[index];
-            let owners = if has_suggestion {
-                owners_from_suggestions
-            } else {
-                unique_keys(identified.iter().copied())
-            };
-            out.push(Candidate {
+            (Source::Custom, rule.name.clone(), rule.idle)
+        } else if let Some(first) = merged.suggestions.first() {
+            (Source::Builtin, first.label.clone(), None)
+        } else {
+            continue;
+        };
+        out.push(Pending {
+            mount,
+            exact,
+            has_suggestion,
+            candidate: Candidate {
                 project_root: dir.to_path_buf(),
                 path,
-                source: Source::Custom,
-                owners,
-                type_label: rule.name.clone(),
-                rule_idle: rule.idle,
+                source,
+                owners: if has_suggestion {
+                    owners_from_suggestions
+                } else {
+                    unique_keys(identified.iter().copied())
+                },
+                type_label,
+                rule_idle,
                 project_id,
                 path_id,
-            });
-        } else if has_suggestion {
-            if all_licensed {
-                let label = merged
-                    .suggestions
-                    .first()
-                    .map(|s| s.label.clone())
-                    .unwrap_or_default();
-                out.push(Candidate {
-                    project_root: dir.to_path_buf(),
-                    path,
-                    source: Source::Builtin,
-                    owners: owners_from_suggestions,
-                    type_label: label,
-                    rule_idle: None,
-                    project_id,
-                    path_id,
-                });
-            } else {
-                report.push(
-                    &path,
-                    IssueKind::Unlicensed,
-                    "内置建议未获默认许可，且无精确自定义规则授权",
-                );
-            }
-        }
+            },
+        });
     }
     out
 }

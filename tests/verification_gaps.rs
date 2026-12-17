@@ -204,3 +204,297 @@ fn discovery_does_not_descend_into_a_mounted_tree_but_finds_a_plain_control() ->
     assert!(other.join("proj/target/debug/deps/x.rlib").is_file());
     Ok(())
 }
+
+/// 固定 0.9.0 的实际建议与审定矩阵。每个建议都建真实目录，关闭项也必须被识别并报告。
+#[test]
+fn locked_mapping_is_checked_for_every_project_and_both_node_branches() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    sandbox.write_config(&sandbox.default_config_body())?;
+    let cases = [
+        ("Cargo.toml", "target .xwin-cache"),
+        ("package.json", "node_modules .angular"),
+        (
+            "package.json",
+            "node_modules android/build android/.gradle ios/build ios/DerivedData ios/Pods .expo .metro",
+        ),
+        (
+            "Assembly-CSharp.csproj",
+            "Library Temp Obj Logs MemoryCaptures Build Builds",
+        ),
+        ("stack.yaml", ".stack-work"),
+        ("cabal.project", "dist-newstyle"),
+        ("build.sbt", "target project/target"),
+        ("pom.xml", "target"),
+        ("build.gradle", "build .gradle"),
+        (
+            "CMakeLists.txt",
+            "build cmake-build-debug cmake-build-release",
+        ),
+        (
+            "game.uproject",
+            "Binaries Build Saved DerivedDataCache Intermediate",
+        ),
+        ("book.ipynb", ".ipynb_checkpoints"),
+        (
+            "main.py",
+            "__pycache__ .pytest_cache .mypy_cache .nox .ruff_cache .tox .venv __pypackages__",
+        ),
+        ("pixi.toml", ".pixi"),
+        ("composer.json", "vendor"),
+        (
+            "pubspec.yaml",
+            "build .dart_tool linux/flutter/ephemeral windows/flutter/ephemeral",
+        ),
+        ("mix.exs", "_build .elixir-tools .elixir_ls .lexical"),
+        ("Package.swift", ".build .swiftpm"),
+        ("build.zig", "zig-cache .zig-cache zig-out"),
+        ("project.godot", ".godot"),
+        ("demo.csproj", "bin obj"),
+        ("turbo.json", ".turbo"),
+        (".terraform.lock.hcl", ".terraform"),
+        ("Podfile", "Pods"),
+    ];
+    let mut expected = Vec::new();
+    for (i, (marker, paths)) in cases.into_iter().enumerate() {
+        let root = sandbox.projects().join(format!("case-{i}"));
+        fs::create_dir(&root)?;
+        fs::write(root.join(marker), b"{}")?;
+        for rel in paths.split_whitespace() {
+            let dir = root.join(rel);
+            fs::create_dir_all(&dir)?;
+            let allowed = match (marker, rel) {
+                ("Cargo.toml", "target") => {
+                    fs::create_dir_all(dir.join("debug/deps"))?;
+                    File::create(dir.join("debug/.cargo-lock"))?;
+                    true
+                }
+                ("package.json", "node_modules") => {
+                    fs::write(
+                        dir.join(".package-lock.json"),
+                        br#"{"lockfileVersion":3,"packages":{}}"#,
+                    )?;
+                    true
+                }
+                ("CMakeLists.txt", _) => {
+                    fs::write(
+                        dir.join("CMakeCache.txt"),
+                        format!("CMAKE_HOME_DIRECTORY:INTERNAL={}", root.display()),
+                    )?;
+                    true
+                }
+                ("main.py", "__pycache__" | ".pytest_cache") => true,
+                _ => false,
+            };
+            expected.push((dir, allowed));
+        }
+    }
+    age_tree(&sandbox.projects(), 10)?;
+    let before = snapshot(&sandbox.projects())?;
+    let output = run(&sandbox)?;
+    let (out, err) = text(&output);
+    assert_eq!(code(&output), 0, "{out}{err}");
+    for (dir, allowed) in expected {
+        let path = dir.to_str().ok_or("夹具路径不可表示")?;
+        assert_eq!(
+            out.lines()
+                .any(|line| line.starts_with("可清理") && line.ends_with(path)),
+            allowed,
+            "{path}: {out}"
+        );
+        assert_eq!(
+            out.contains(&format!("[未许可] {path}  ")),
+            !allowed,
+            "{path}: {out}"
+        );
+    }
+    assert!(out.contains("候选 8 个 | 可清理 8 个"), "{out}");
+    assert_eq!(snapshot(&sandbox.projects())?, before);
+    Ok(())
+}
+
+#[test]
+fn a_new_round_requires_fresh_evidence_for_each_conditional_license() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    sandbox.write_config(&sandbox.default_config_body())?;
+    let projects = sandbox.projects();
+    cargo_project(&projects, "cargo")?;
+    node_project_with_evidence(&projects, "node")?;
+    let cmake = projects.join("cmake");
+    fs::create_dir_all(cmake.join("build"))?;
+    fs::write(cmake.join("CMakeLists.txt"), b"")?;
+    let cache = cmake.join("build/CMakeCache.txt");
+    fs::write(
+        &cache,
+        format!("CMAKE_HOME_DIRECTORY:INTERNAL={}", cmake.display()),
+    )?;
+    age_tree(&projects, 10)?;
+    let first = run(&sandbox)?;
+    let (out, err) = text(&first);
+    assert_eq!(code(&first), 0, "{out}{err}");
+    assert!(out.contains("候选 3 个 | 可清理 3 个"), "{out}");
+    fs::rename(
+        projects.join("cargo/target/debug/deps"),
+        projects.join("cargo/target/debug/old-deps"),
+    )?;
+    fs::write(
+        projects.join("node/node_modules/.package-lock.json"),
+        br#"{"lockfileVersion":2,"packages":{}}"#,
+    )?;
+    fs::write(
+        cache,
+        format!("CMAKE_HOME_DIRECTORY:INTERNAL={}", projects.display()),
+    )?;
+    age_tree(&projects, 10)?;
+    let before = snapshot(&projects)?;
+    let second = run(&sandbox)?;
+    let (out, err) = text(&second);
+    assert_eq!(code(&second), 0, "{out}{err}");
+    assert!(out.contains("候选 0 个"), "{out}");
+    for rel in ["cargo/target", "node/node_modules", "cmake/build"] {
+        assert!(
+            out.contains(&format!("[未许可] {}  ", projects.join(rel).display())),
+            "{out}"
+        );
+    }
+    assert_eq!(snapshot(&projects)?, before);
+    Ok(())
+}
+
+#[test]
+fn cross_project_suggestions_are_merged_before_pruning() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let root = sandbox.projects();
+    cargo_project(&root, "sbt/project")?;
+    fs::write(root.join("sbt/build.sbt"), b"")?;
+    cargo_project(&root, "sbt/project/target/nested")?;
+    let android = root.join("node/android");
+    fs::create_dir_all(root.join("node/ios"))?;
+    fs::create_dir_all(android.join("build"))?;
+    fs::write(root.join("node/package.json"), b"{}")?;
+    fs::write(android.join("CMakeLists.txt"), b"")?;
+    fs::write(
+        android.join("build/CMakeCache.txt"),
+        format!("CMAKE_HOME_DIRECTORY:INTERNAL={}", android.display()),
+    )?;
+    age_tree(&root, 10)?;
+    let before = snapshot(&root)?;
+    let outer = r#""{root}/projects""#;
+    let inner = r#""{root}/projects/sbt/project", "{root}/projects/node/android""#;
+    let exact = "[[custom_rules]]
+name='exact'
+anchors=['Cargo.toml','CMakeLists.txt']
+targets=['target','build']
+";
+    for roots in [
+        outer.to_owned(),
+        format!("{inner},{outer}"),
+        format!("{outer},{inner}"),
+    ] {
+        for (rules, allowed) in [("", false), (exact, true)] {
+            sandbox.write_config(&format!(
+                "scan_roots=[{roots}]
+[logging]
+log_dir='{{root}}/logs'
+{rules}"
+            ))?;
+            let output = run(&sandbox)?;
+            let (out, err) = text(&output);
+            assert_eq!(code(&output), 0, "{out}{err}");
+            for target in ["sbt/project/target", "node/android/build"] {
+                assert_eq!(
+                    out.lines()
+                        .filter(|l| l.starts_with("可清理") && l.ends_with(target))
+                        .count(),
+                    usize::from(allowed),
+                    "{out}"
+                );
+                assert_eq!(
+                    out.matches(&format!("[未许可] {}  ", root.join(target).display()))
+                        .count(),
+                    usize::from(!allowed),
+                    "{out}"
+                );
+            }
+            assert_eq!(
+                candidate_row(&out, "target/nested/target").is_some(),
+                !allowed,
+                "{out}"
+            );
+        }
+    }
+    assert_eq!(snapshot(&root)?, before);
+    Ok(())
+}
+
+#[test]
+fn cross_project_exact_rule_keeps_thresholds_and_protection() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let root = sandbox.projects();
+    cargo_project(&root, "project")?;
+    fs::write(root.join("build.sbt"), b"")?;
+    age_tree(&root, 10)?;
+    let config = format!(
+        "{}[type_overrides]
+sbt='480h'
+cargo='24h'
+[[custom_rules]]
+name='exact'
+anchors=['Cargo.toml']
+targets=['target']
+",
+        sandbox.default_config_body()
+    );
+    sandbox.write_config(&config)?;
+    let output = run(&sandbox)?;
+    let (out, err) = text(&output);
+    assert_eq!(code(&output), 0, "{out}{err}");
+    assert!(out.contains("未达阈值 20days"), "{out}");
+    sandbox.write_config(&format!(
+        "{config}idle_time='48h'
+"
+    ))?;
+    let output = run(&sandbox)?;
+    let (out, err) = text(&output);
+    assert_eq!(code(&output), 0, "{out}{err}");
+    assert!(
+        out.contains("可清理 1 个") && out.contains("2days"),
+        "{out}"
+    );
+    {
+        let _lock = HeldLock::acquire(&root.join("project/target/debug/.cargo-lock"))?;
+        let output = run(&sandbox)?;
+        let (out, err) = text(&output);
+        assert_eq!(code(&output), 0, "{out}{err}");
+        assert!(out.contains("跳过(构建锁占用)"), "{out}");
+    }
+    fs::write(root.join("project/target/.noclean"), b"")?;
+    age_tree(&root, 10)?;
+    let output = run(&sandbox)?;
+    let (out, err) = text(&output);
+    assert_eq!(code(&output), 0, "{out}{err}");
+    assert!(out.contains("可清理 0 个") && out.contains("豁免"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn cross_project_exact_rule_cannot_override_unsafe_evidence() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let root = sandbox.projects();
+    cargo_project(&root, "project")?;
+    fs::write(root.join("build.sbt"), b"")?;
+    std::os::unix::fs::symlink("debug", root.join("project/target/release"))?;
+    sandbox.write_config(&format!(
+        "{}[[custom_rules]]\nname='exact'\nanchors=['Cargo.toml']\ntargets=['target']\n",
+        sandbox.default_config_body()
+    ))?;
+    let before = snapshot(&root)?;
+    let output = run(&sandbox)?;
+    let (out, err) = text(&output);
+    assert_eq!(code(&output), 2, "{out}{err}");
+    assert!(
+        out.contains("候选 0 个") && out.contains("身份证据路径不安全"),
+        "{out}{err}"
+    );
+    assert_eq!(snapshot(&root)?, before);
+    Ok(())
+}

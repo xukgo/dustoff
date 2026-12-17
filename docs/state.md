@@ -2,20 +2,22 @@
 
 ## 当前身份与基线
 
-维护者已授权 P0–P3（见下方活动任务）。实施基线为 `2ac0251`，设计基线为 `c81a6c6`。P4–P6 未授权，未实施。
+维护者已授权 P0–P4（见下方活动任务）。实施基线为 `2ac0251`，设计基线为 `c81a6c6`。P5–P6 未授权，未实施。
 
 ## 活动任务
 
-- 授权：维护者 2026-12-16 授权实施 P0–P3，范围与红线见根 [AGENTS.md](../AGENTS.md)。
-- 进度：P0–P3 已实施。第一轮修复 R01–R10 全部完成。R01 按维护者裁定方案 B 落盘为归属清单设计（[ADR-SAFE-048](adr/topics/safety.md#adr-safe-048)）并实现，归属清单相关用例 30 项通过。Linux 测试 150 项通过（稳定版 1.94 与 MSRV 1.90）。Windows 原生测试未执行。明细见 [测试追踪](testing/traceability.md#对照场景与修复回归)。
+- 授权：维护者 2026-12-16 授权实施 P0–P3，2026-12-17 追加授权 P4 初始化、历史与审计，范围与红线见根 [AGENTS.md](../AGENTS.md)。
+- 进度：P0–P3 预演准出复核通过。P4 初始化、历史与审计已修复 P4-01～P4-03 并通过双平台（Linux 两版各 354 项、Windows 两版各 112 项单元与 14 项集成）回归及再次独立准出复核。P5–P6 仍未授权。
 - 验证：测试与门禁的实测结果、覆盖映射与未测项见 [测试追踪](testing/traceability.md)。
 - 第三轮复审：L-08、L-10、L-11、L-12 与 L-09 的 A、B 类已修复；L-09 C 类按维护者裁定 A′（[ADR-SAFE-050](adr/topics/safety.md#adr-safe-050)）实现。
 - 第四轮复审（2026-12-17）：L-13（清单对象连续性，[ADR-SAFE-051](adr/topics/safety.md#adr-safe-051)）、L-14（保护范围传递，扩展 A′ 的适用范围）、L-15（挂载快照整体失败恢复为退出码 1）、L-16（mountinfo 必需字段完整性）已修复并有回归测试；Linux 测试 304 项通过（1.94 与 1.90）。
 - 第五轮复审（2026-12-17）：L-17（保护证据按强度全序合并，[ADR-SAFE-052](adr/topics/safety.md#adr-safe-052)）、L-18（终端诊断唯一出口）与 A-01（保护依据按轮准备、配置快照不可变，[ADR-ENG-014](adr/topics/engineering.md#adr-eng-014)）已修复并有回归测试；Linux 测试 318 项通过（1.94 与 1.90）。
 - 第六轮复审（2026-12-17）：L-19（非 Linux 的挂载快照占位值被公共发现逻辑当作真实观察，Windows 普通扫描根被拒绝）已修复，“没有快照”改为类型上的 `None`，比较收进 `Relations::confirm_mount`，Linux 核验不变；Linux 测试 323 项通过（1.94 与 1.90）；Windows 原生仍未验证。
 - 第七轮（2026-12-17）：对第六轮修复后的受审工作区，独立逻辑复审 PASS WITH NOTES（L-19 已关闭，无 HIGH/CRITICAL）、架构审查 PASS WITH NOTES、代码简化审查 PASS WITH NOTES。收尾 S-01（删除挂载关系的不可命中去重）、S-02（别名直接迭代）与 L-20（校准 Windows 测试说明，树快照补文件内容比较）已通过最终定点验收（PASS WITH NOTES）。Windows 原生资格未通过，真实 procfs 故障与 btrfs 实机未验证。P0–P3 实现完成不等于 P3 双平台正式准出。
-- 阻塞：无设计阻塞。Windows 原生运行环境缺失，平台资格未通过。
-- 下一步：补齐 Windows 原生资格验证。P4 须另行授权。计划见 [V1 分阶段实施计划](plans/active/V1-implementation.md)。
+- Windows 清单首次发布方案 A 已实施。两版各连续 5 轮通过 98 项单元测试，另各通过 4 项集成和 30 次 CLI 日志轮转，未复现错误 5。P3 仍有下列资格缺口。
+- Windows 专项（Task 2.1）：两版各 7 项集成通过，已验证长路径扫描、共享拒绝隔离、真实 Cargo 持锁与释放、双卷独立根、跨卷 Junction 和运行文件大小写冲突。
+- Task 2.2 准出复核：P0 构建与入口、P1 预演日志故障降级已通过。维护者裁定按现有[发现契约](design/discovery.md#产物身份证据)修复跨项目建议冲突。P2 双平台回归及 P3 完整预演复核通过。计划见 [V1 分阶段实施计划](plans/active/V1-implementation.md)。
+- P4（2026-12-17）已接通初始化与只读历史查询。三锁、运行日志开始事件、尾行核验、六种结果及逐条追加以沙箱已知结果验证。真实清理与调度仍关闭，进入 P5 须另行授权。
 
 ## 本轮实施缺口
 
@@ -25,11 +27,10 @@
 
 | 缺口 | 影响 | 处理 |
 | --- | --- | --- |
-| Windows 原生能力：只读观察、只读重试、长路径、共享冲突、清单的硬链接不覆盖与重命名替换、目录同步 | 观察能力已接入并通过交叉检查；原生运行未执行（本机缺 mingw-w64 与 wine）。清单的硬链接与重命名语义依据 Win32 常规约定，未经原生验证 | 不标记通过。需原生 Windows 补跑 `cargo test --locked` 并核验清单用例 |
-| 挂载边界：绑定挂载候选与跨挂载剪枝 | 两者均已 `unshare -Urm` 实测；跨设备身份的清单拒绝未单独实测 | 补跨设备身份用例 |
-| 运行日志故障注入：刷新失败、清退删除失败 | 清单写入、临时文件占用、活动路径变目录、符号链接、中断恢复等已 E2E 实测；刷新（fsync）失败与清退删除失败无可移植的注入手段，未覆盖 | P1 准出条件仍未全部满足，不得标记通过 |
-| 发现适配逐类实测：上游映射变化、证据失效、跨项目冲突 | 23 类精确标记与后缀规则已与 kondo-lib 0.9.0 源码逐项核对（单元）；Node 的 React Native 分支与 Angular 额外路径已 E2E 验证；上游版本变化与跨项目冲突未实测 | P2 准出条件仍未全部满足，待补 |
-| 真实 Cargo 持锁互操作 | 已由真实 `cargo build` 持锁用例覆盖（Linux）；Windows 原生未验证 | 随 Windows 原生补测 |
+| Windows 原生能力 | 预演专项已通过，目录同步仍为空实现，未知重解析点仅有判定表覆盖 | 断电持久性和未知标签端到端行为不能据此签收 |
+| Linux 特殊挂载 | 绑定挂载、跨挂载剪枝及不同设备上复制日志与清单后的拒绝接管已实测 | btrfs 实机及真实 procfs 不可读未测 |
+| 日志故障的平台覆盖 | Linux 路径限定的系统调用注入已覆盖归属头同步、追加和清退失败 | 仅验证预演降级与恢复，不能证明断电持久性 |
+| 构建锁覆盖范围 | Linux 与 Windows 默认布局已实测 | 不外推到独立构建目录、无锁布局或探测后的新构建 |
 
 ## 关键决策清单
 
@@ -37,7 +38,7 @@
 
 ## 可实施规格准出检查
 
-L3 已按 V1 范围复核八项门禁，原始 FRD 格式告警仍保留，尚未授权实施。以下是设计检查，不代表产品实测或编码授权。
+L3 已按 V1 范围复核八项门禁，原始 FRD 格式告警仍保留，实施范围见活动任务。以下是设计检查，不代表产品实测或编码授权。
 
 | 项目 | 当前结论 |
 | --- | --- |
@@ -51,6 +52,12 @@ L3 已按 V1 范围复核八项门禁，原始 FRD 格式告警仍保留，尚�
 | 8 机械检查 | 路由及治理版本锚点已核对。原始 FRD 末尾空行仍使全仓严格检查失败，保留原文 |
 
 ## Design Blocker
+
+当前无活跃设计阻塞项。2026-12-17 P4 独立准出复核发现的 P4-01（九字段严格类型校验）、P4-02（持锁尾行及行界逐次复核；Windows 强制锁同时阻止不截断的外部原地覆写）与 P4-03（错误原因与 `[measurement_incomplete]` 独立校验）已按既有契约修复，并通过双平台回归与再次独立准出复核，见[测试追踪](testing/traceability.md#p4-独立准出复核)。
+
+跨项目建议冲突已于 2026-12-17 按现有契约修复并关闭。验证范围见[测试追踪](testing/traceability.md#检查执行结果)。
+
+Windows 清单发布已于 2026-12-17 按[ADR-SAFE-051](adr/topics/safety.md#adr-safe-051)裁定并完成专项回归。首次失败仍停止本进程日志修改，不重试。
 
 R01 已由维护者裁定为方案 B（持久清单），决议记录为 [ADR-SAFE-048](adr/topics/safety.md#adr-safe-048)，契约见 [运行日志归属与轮转](design/observability.md#运行日志归属与轮转)。下表保留三个选项的对比作为决议依据。真实清理仍须通过下列验证。
 
@@ -88,10 +95,10 @@ R01 已由维护者裁定为方案 B（持久清单），决议记录为 [ADR-SA
 
 | 决策时机 | 问题与影响 |
 | --- | --- |
-| 真实清理启用前 | 两平台须实测[历史文件互斥](design/verification.md#历史文件互斥)、[多读者与读写竞争](design/verification.md#历史查询共享锁)、同一持锁句柄读写、别名及路径替换边界。 |
-| 发现适配验收前 | 按[许可矩阵](design/discovery.md#内置产物许可矩阵)逐类验证映射、证据失效和跨项目冲突。默认许可已分级，尚未实测。 |
+| 真实清理启用前 | 两平台已在沙箱验证[历史文件互斥](design/verification.md#历史文件互斥)、[多读者与读写竞争](design/verification.md#历史查询共享锁)、同一持锁句柄读写、硬链接和路径替换。接入真实候选后仍须验证修改前及追加前的时序。 |
+| 发现适配验收前 | 按[许可矩阵](design/discovery.md#内置产物许可矩阵)逐类验证映射、证据失效和跨项目冲突。锁定版 23 类映射、Node 两个分支、跨轮证据失效及跨项目冲突已验证，升级时重新核对。 |
 | 真实删除启用前 | 已确认[可信本地目录前提](design/requirements.md#本地文件系统信任边界)。按[平台安全要求](design/architecture.md#平台安全与依赖选型)验证可检测替换、越界、链接与重试保护，尤其是 Windows 不穿越目标识别 Junction 及其映射变化的能力。 |
-| 真实清理启用前 | [标准库日志适配](engineering/build-and-release.md#信号运行日志与错误处理)尚未实测。须验证两平台[写入失败阻断](design/verification.md#运行日志失效与恢复)、[轮转与恢复](design/verification.md#退出信号与运行日志)及多进程竞争。 |
+| 真实清理启用前 | [运行日志](engineering/build-and-release.md#信号运行日志与错误处理)已完成清单与轮转回归。已用沙箱核对开始和结果日志失败，真实模式仍须补齐两平台[写入失败阻断](design/verification.md#运行日志失效与恢复)、[轮转与恢复](design/verification.md#退出信号与运行日志)及多进程竞争。 |
 | 规模数据、资源事故或独立审查证据出现时 | 运行日志清单的记录集合驻留内存，写回另有缓冲，异常超长字符串仍消耗资源。已作为已知工程限制保留，不视为已解决。见 [运行日志归属与轮转](design/observability.md#运行日志归属与轮转)。 |
 
 ## 待验证依赖假设
@@ -99,6 +106,6 @@ R01 已由维护者裁定为方案 B（持久清单），决议记录为 [ADR-SA
 - **部分验证，适配细节待核查**。核对 kondo-lib 发布源码 [Project 与产物映射](https://docs.rs/kondo-lib/0.9.0/src/kondo_lib/lib.rs.html#151-196)及[扫描迭代器与选项](https://docs.rs/kondo-lib/0.9.0/src/kondo_lib/lib.rs.html#374-503)。可独立取得产物目录建议，无需调用删除。Node 映射还会读取项目目录。公开扫描在首个类型命中后跳过子树，部分目录项和类型读取错误被忽略，不能单靠扫描结果证明类型完整。扫描选项可控制链接跟随和文件系统范围，未见按目录注入排除策略或只识别当前目录的公开入口。
 - **默认清理风险**。[上游产物表](https://docs.rs/kondo-lib/0.9.0/src/kondo_lib/lib.rs.html#38-120)包含 Unreal 的 `Saved` 和 React Native 的 `android/build` 等路径。[Epic 目录说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-engine-directory-structure)指出 Saved 包含自动保存文件。两者均未授予默认许可，见[许可矩阵](design/discovery.md#内置产物许可矩阵)。
 - 确认发现适配前仍须逐类核查识别条件、映射中的额外访问和错误可见性，以及双平台链接行为。源码核查不表示版本已锁定或实测通过。
-- **Cargo 部分验证**。[布局源码](https://docs.rs/cargo/0.91.0/src/cargo/core/compiler/layout.rs.html#137-194)在输出目录持有 `.cargo-lock`，例如 `target/debug`、`target/release` 或带目标平台的子目录。独立构建目录可能另有一把锁。锁随布局对象释放。[锁实现](https://docs.rs/cargo/0.91.0/src/cargo/util/flock.rs.html#339-360)在检测到 NFS 或部分不支持的环境下可能放弃加锁。该版本 Linux 使用 flock，Windows 使用 LockFileEx。双平台互斥效果、扫描范围外的锁、无锁布局和探测后新构建的风险仍待核验，不能据此承诺全程互斥。
+- **Cargo 部分验证**。[布局源码](https://docs.rs/cargo/0.91.0/src/cargo/core/compiler/layout.rs.html#137-194)在输出目录持有 `.cargo-lock`，例如 `target/debug`、`target/release` 或带目标平台的子目录。独立构建目录可能另有一把锁。锁随布局对象释放。[锁实现](https://docs.rs/cargo/0.91.0/src/cargo/util/flock.rs.html#339-360)在检测到 NFS 或部分不支持的环境下可能放弃加锁。该版本 Linux 使用 flock，Windows 使用 LockFileEx。已验证双平台默认布局下的实际持锁拦截。扫描范围外的锁、无锁布局和探测后新构建的风险仍待核验，不能据此承诺全程互斥。
 - [Cargo 另一版布局源码](https://docs.rs/cargo/0.101.0/src/cargo/compiler/layout.rs.html#257-307)还使用 `.cargo-build-lock` 和 `.cargo-artifact-lock`，并可能共享持有 `.cargo-lock`。不能把单一文件名或排他持有当作通用前提。
 - 双平台文件操作的证据与待验证边界见[平台安全与依赖选型](design/architecture.md#平台安全与依赖选型)。

@@ -1,5 +1,5 @@
 #![cfg(windows)]
-//! Windows 原生条件测试：Junction 与重解析点边界（docs/design/cleanup-safety.md#windows-内部-junction）。
+//! Windows 原生条件测试：扫描、构建锁及 Junction 与重解析点边界（docs/design/cleanup-safety.md#windows-内部-junction）。
 //!
 //! 仅在 Windows 上编译与运行；Linux 主机只能做交叉静态检查（`cargo check --target x86_64-pc-windows-gnu
 //! --all-targets`），不能证明这些用例在原生 Windows 上通过。所有对象位于 TempDir 沙箱内，Junction
@@ -13,6 +13,9 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
+#[path = "common/cargo_build.rs"]
+mod cargo_build;
+
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -23,8 +26,11 @@ fn slash(path: &Path) -> String {
 }
 
 fn make_junction(link: &Path, target: &Path) -> io::Result<()> {
+    // 为 cmd 内置的 mklink 使用 Windows 原生路径分隔符。
+    let link: std::path::PathBuf = link.components().collect();
+    let target: std::path::PathBuf = target.components().collect();
     let output = Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
+        .args(["/D", "/C", "mklink", "/J"])
         .arg(link)
         .arg(target)
         .output()?;
@@ -32,7 +38,8 @@ fn make_junction(link: &Path, target: &Path) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "mklink /J 失败: {}",
+            "mklink /J 失败: {}{}",
+            String::from_utf8_lossy(&output.stderr),
             String::from_utf8_lossy(&output.stdout)
         )))
     }
@@ -230,7 +237,13 @@ fn tree_state(dir: &Path) -> io::Result<Vec<Node>> {
                 modified: meta.modified()?,
                 readonly: meta.permissions().readonly(),
                 content: if meta.is_file() {
-                    Some(fs::read(&path)?)
+                    // Windows 上 Cargo 的排他锁会拒绝读取，零长度已唯一确定全部内容。
+                    Some(if meta.len() == 0 {
+                        Vec::new()
+                    } else {
+                        fs::read(&path)
+                            .map_err(|err| io::Error::other(format!("{}: {err}", path.display())))?
+                    })
                 } else {
                     None
                 },
@@ -252,7 +265,7 @@ fn tree_state(dir: &Path) -> io::Result<Vec<Node>> {
 /// Windows 的挂载身份是实际文件对象的卷序列号，没有 Linux 的挂载快照；公共发现逻辑不得拿“没有快照”
 /// 的占位值与它比较，更不得报告 mountinfo 不一致。本用例只验证端到端结果（含产物树的目录项、文件内容、
 /// 长度、修改时间与只读属性不变），不断言卷序列号的具体取值（非零不是产品准入条件；Linux 上以显式非零
-/// 观察值验证同一条公共路径）。用例仅通过目标静态检查，未在原生 Windows 运行。
+/// 观察值验证同一条公共路径）。
 #[test]
 fn an_ordinary_scan_root_is_entered_and_its_stale_artifact_found() -> TestResult {
     let env = Env::new()?;
@@ -301,4 +314,135 @@ fn history_files(dir: &Path) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+#[test]
+fn long_unicode_project_path_is_scanned_without_changes() -> TestResult {
+    use std::os::windows::ffi::OsStrExt;
+    let env = Env::new()?;
+    let root = env.root().join("projects");
+    let project = root
+        .join("长路径项目".repeat(26))
+        .join("构建测试".repeat(32));
+    assert!(project.as_os_str().encode_wide().count() > 260);
+    cargo_project(&project)?;
+    age_tree(&root)?;
+    let before = tree_state(&root)?;
+    let output = env.dry_run()?;
+    let (out, err) = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{out}{err}");
+    assert!(
+        out.contains("候选 1 个 | 可清理 1 个") && out.contains("64.00 KiB"),
+        "{out}"
+    );
+    assert!(
+        out.contains(&project.join("target").display().to_string()),
+        "{out}"
+    );
+    assert_eq!(tree_state(&root)?, before);
+    assert!(!history_files(&env.root().join("local"))?);
+    Ok(())
+}
+
+#[test]
+fn sharing_denial_is_local_and_is_not_reported_as_a_busy_lock() -> TestResult {
+    let env = Env::new()?;
+    let root = env.root().join("projects");
+    cargo_project(&root.join("blocked"))?;
+    cargo_project(&root.join("free"))?;
+    age_tree(&root)?;
+    let before = tree_state(&root)?;
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(root.join("blocked/target/debug/.cargo-lock"))?;
+    let output = env.dry_run()?;
+    drop(held);
+    let (out, err) = text(&output);
+    assert_eq!(output.status.code(), Some(2), "{out}{err}");
+    assert!(out.contains("候选 2 个 | 可清理 1 个 | 选择性清理 0 个 | 跳过 0 个 | 故障 1 个 | 预计可释放 64.00 KiB"), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("可清理") && l.ends_with(r"free\target")),
+        "{out}"
+    );
+    assert!(
+        out.contains("无法打开构建锁") && !out.contains("构建锁占用"),
+        "{out}"
+    );
+    let after = env.dry_run()?;
+    assert!(
+        after.status.success() && text(&after).0.contains("可清理 2 个"),
+        "{after:?}"
+    );
+    assert_eq!(tree_state(&root)?, before);
+    assert!(!history_files(&env.root().join("local"))?);
+    Ok(())
+}
+
+#[test]
+fn real_cargo_build_blocks_the_candidate_until_release() -> TestResult {
+    let env = Env::new()?;
+    let project = env.root().join("projects/live");
+    cargo_build::while_building(env.root(), &project, || {
+        age_tree(&project)?;
+        let before = tree_state(&project)?;
+        let output = env.dry_run()?;
+        let (out, err) = text(&output);
+        assert_eq!(output.status.code(), Some(0), "{out}{err}");
+        assert!(
+            out.contains("跳过(构建锁占用)")
+                && out.contains("可清理 0 个")
+                && out.contains("预计可释放 0 B"),
+            "{out}"
+        );
+        assert_eq!(tree_state(&project)?, before);
+        Ok(())
+    })?;
+    age_tree(&project)?;
+    let output = env.dry_run()?;
+    let (out, err) = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{out}{err}");
+    assert!(out.contains("候选 1 个 | 可清理 1 个"), "{out}");
+    assert!(!history_files(&env.root().join("local"))?);
+    Ok(())
+}
+
+#[test]
+fn cross_project_closed_suggestions_block_nested_licenses() -> TestResult {
+    let env = Env::new()?;
+    let root = env.root().join("projects");
+    cargo_project(&root.join("sbt/Project"))?;
+    fs::write(root.join("sbt/build.sbt"), b"")?;
+    cargo_project(&root.join("sbt/Project/target/nested"))?;
+    let android = root.join("node/android");
+    fs::create_dir_all(root.join("node/ios"))?;
+    fs::create_dir_all(android.join("build"))?;
+    fs::write(root.join("node/package.json"), b"{}")?;
+    fs::write(android.join("CMakeLists.txt"), b"")?;
+    fs::write(
+        android.join("build/CMakeCache.txt"),
+        format!("CMAKE_HOME_DIRECTORY:INTERNAL={}", slash(&android)),
+    )?;
+    age_tree(&root)?;
+    let before = tree_state(&root)?;
+    let output = env.dry_run()?;
+    let (out, err) = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{out}{err}");
+    let out = out.replace('\\', "/").to_lowercase();
+    assert!(out.contains("候选 1 个 | 可清理 1 个"), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("可清理") && l.ends_with("target/nested/target")),
+        "{out}"
+    );
+    for target in ["sbt/project/target", "node/android/build"] {
+        assert!(
+            out.lines()
+                .any(|l| l.contains("[未许可]") && l.contains(target)),
+            "{out}"
+        );
+    }
+    assert_eq!(tree_state(&root)?, before);
+    Ok(())
 }

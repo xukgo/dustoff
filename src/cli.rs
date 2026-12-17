@@ -38,7 +38,7 @@ pub enum Command {
         #[arg(long)]
         dry_run: bool,
     },
-    /// 查询清理历史（尚未接通）
+    /// 只读查询清理历史与全文件统计
     History {
         /// 明细显示条数
         #[arg(long, default_value_t = 20)]
@@ -50,9 +50,9 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// 生成带注释的配置模板（尚未接通）
+    /// 生成带注释的配置模板，初始扫描根为空
     Init {
-        /// 允许覆盖已有配置（尚未接通）
+        /// 允许覆盖已核验的单链接普通配置文件
         #[arg(long)]
         force: bool,
     },

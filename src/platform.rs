@@ -1,12 +1,14 @@
 //! 平台访问边界：文件身份、挂载身份、链接类别、不跟随链接的打开与锁探测。
 //!
-//! 本模块只返回观察结果，不解释任何清理策略。
+//! 本模块返回观察与操作结果，不解释清理策略。
 //!
 //! - Linux / Unix：身份来自 `lstat` 的设备号与 inode；挂载身份来自 `statx` 的挂载 ID。
 //! - Windows：身份来自句柄的卷序列号与文件索引（`GetFileInformationByHandle`）；链接类别来自
 //!   reparse tag（符号链接与挂载点/Junction 区分）；挂载身份以卷序列号近似（卷挂载点与 Junction 另由链接类别识别）。
 //!
 //! 无法在当前平台核验的能力返回错误，调用方必须按“无法判定”处理（fail closed）。
+
+pub mod checked_file;
 
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io;
@@ -244,7 +246,7 @@ pub fn random_bytes(_buf: &mut [u8]) -> io::Result<()> {
 #[cfg(windows)]
 #[expect(
     unsafe_code,
-    reason = "Windows 句柄信息与 reparse tag 只能通过 FFI 取得；调用前句柄由 std 打开且有效，输出缓冲为局部值，见各函数 SAFETY 注释"
+    reason = "Windows 句柄查询、随机源与禁止覆盖的清单发布使用 Win32 FFI，见各调用的 SAFETY 注释"
 )]
 mod windows_ffi {
     use std::fs::{File, OpenOptions};
@@ -260,7 +262,7 @@ mod windows_ffi {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FileAttributeTagInfo,
-        GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetFileInformationByHandle, GetFileInformationByHandleEx, MoveFileExW,
     };
     use windows_sys::Win32::System::SystemServices::{
         IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
@@ -269,6 +271,44 @@ mod windows_ffi {
     use super::{FileIdentity, LinkKind};
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+
+    /// 对普通路径先做 Windows 词法绝对化，再为长路径补扩展前缀。不得解析链接。
+    fn wide_path(path: &Path) -> io::Result<Vec<u16>> {
+        use std::os::windows::ffi::OsStrExt;
+        use std::path::{Component, Prefix};
+
+        let path = std::path::absolute(path)?;
+        let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        if units.len() >= 260
+            && let Some(Component::Prefix(prefix)) = path.components().next()
+        {
+            match prefix.kind() {
+                Prefix::Disk(_) => {
+                    units.splice(..0, r"\\?\".encode_utf16());
+                }
+                Prefix::UNC(..) => {
+                    units.splice(..2, r"\\?\UNC\".encode_utf16());
+                }
+                _ => {} // 已带命名空间前缀，保持原样。
+            }
+        }
+        units.push(0);
+        Ok(units)
+    }
+
+    /// 仅供日志清单首次发布。同目录重命名，不允许覆盖、跨卷复制或延迟执行。
+    pub fn publish_new_manifest(tmp: &Path, target: &Path) -> io::Result<()> {
+        let from = wide_path(tmp)?;
+        let to = wide_path(target)?;
+        // SAFETY: 两个缓冲均无内嵌 NUL、以 NUL 结尾，在同步调用返回前保持有效。
+        if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 
     /// 只申请读取属性的句柄。`no_follow` 为真时打开链接本身而非其目标。
     pub fn open_attributes(path: &Path, no_follow: bool) -> io::Result<File> {
@@ -376,6 +416,9 @@ mod windows_ffi {
         }
     }
 }
+
+#[cfg(windows)]
+pub use windows_ffi::publish_new_manifest;
 
 /// 以操作系统随机源填满缓冲，失败即返回错误，无回退。
 #[cfg(windows)]
