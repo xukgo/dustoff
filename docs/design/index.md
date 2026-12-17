@@ -55,7 +55,7 @@ Dustoff 面向开发者，手动或定期扫描指定开发目录，按每个构
 | 锚点、多类型项目与内嵌仓库 | [自定义锚点](discovery.md#自定义规则授权)、[多类型阈值](discovery.md#候选合并与阈值继承)、[内嵌仓库保护范围](discovery.md#版本控制目录保护)及[验收](verification.md#项目身份与内嵌仓库) |
 | 核对目标限制、非法配置、规则顺序与阈值继承 | [目标语法](discovery.md#自定义规则授权)、[版本控制目录保护](discovery.md#版本控制目录保护)、[规则优先级与阈值](discovery.md#候选合并与阈值继承)及[对应验收](verification.md#自定义规则校验与顺序) |
 | 核对选择性清理的时间、空间与历史 | [活跃度与预演估算](cleanup-safety.md#活跃度与预演估算)、[清理结果与成功次数](observability.md#清理结果与成功次数)及[统计验收](verification.md#选择性清理与统计) |
-| 核对验收范围 | 先读[验收规格](verification.md)。FRD 第 6 节第 8 项按[重载规则](api-contract.md#daemon-配置失效与恢复)及[验收](verification.md#配置重载)修订，其余 10 项继续继承 |
+| 核对验收范围 | 先读[验收规格入口](verification/index.md)，再按能力域查验收场景；旧主题锚点由[兼容入口](verification.md)保留。FRD 第 6 节第 8 项按[重载规则](api-contract.md#daemon-配置失效与恢复)及[验收](verification.md#配置重载)修订，其余 10 项继续继承 |
 
 ## 已知约束
 

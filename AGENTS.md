@@ -1,13 +1,9 @@
 # Dustoff 协作入口
 
 Dustoff 是 Rust 编写的 Linux / Windows 构建产物定时清理工具，按平台交付单一可执行文件，涉及不可撤销的永久删除。
-**当前授权范围（2026-12-17）**：维护者已授权实施 **P0～P4**（产品源码、Rust 工程与构建配置、测试、必要工程配置与实施进度文档），目标为 `run --dry-run` 完整流程及 P4 初始化、历史与审计。历史写入端只用沙箱已知结果验证。以下仍需另行授权：P5～P6（真实删除、调度与发布）、真实永久删除能力、产物只读属性修改能力、`git commit` / `git push`、组织级工程规范仓库修改、真实用户目录操作。新增或替换重要 Rust 库仍须先征得授权。 第一轮专项修复补充：维护者已批准 Windows 只读观察所需的 `windows-sys`（仅身份、链接数与重解析点只读查询，见 [Windows 只读观察依赖与交叉检查](docs/engineering/build-and-release.md#windows-只读观察依赖与交叉检查)）；未授权真实删除、属性修改或 P5 及以上能力。 R01 设计修订（2026-12-16，维护者选择方案 B）：授权实现 Dustoff 自有运行日志的归属清单与轮转清退，仅限清单可证明归属的日志文件（见 [运行日志归属与轮转](docs/design/observability.md#运行日志归属与轮转)）；仍不授权删除构建产物、修改属性或 P5 及以上能力。 第三轮专项修复补充（2026-12-16）：维护者确认归属清单 v2 与 128 bit 归属令牌，并确认复用既有直接依赖的特性提供随机源——`rustix` 的 `rand`（Linux `getrandom`）与 `windows-sys` 的 `Win32_Security_Cryptography`（仅 `BCryptGenRandom`），不新增 crate，不扩大 Windows API 的其他使用范围（见 [依赖与特性](docs/engineering/build-and-release.md#依赖与特性)）；不实现版本 1 清单自动迁移。
+**当前授权状态（2026-12-17）**：维护者已授权并完成 **P0–P6**，包括 `run --dry-run`、初始化与历史审计、受限真实单轮清理、daemon 调度及双平台发布交付。P5 的 Windows 只读属性清除与单次重试仅适用于授权的沙箱测试夹具；P6 信号及清单发布能力边界见 [工程基线](docs/engineering/build-and-release.md)、[ADR-ENG-010](docs/adr/topics/engineering.md#adr-eng-010) 与 [ADR-SAFE-051](docs/adr/topics/safety.md#adr-safe-051)。
 
-2026-12-17 维护者批准 Windows 清单首次发布方案 A。允许既有 `windows-sys` 的 `MoveFileExW`（标志为 0）仅用于同目录运行日志归属清单首次发布，不覆盖、不重试。见 [ADR-SAFE-051](docs/adr/topics/safety.md#adr-safe-051)。
-
-2026-12-17 维护者追加授权 **P5**（受限永久删除与真实单轮 `dustoff run`，含限定在沙箱测试内的 Windows 单链接 `FILE_ATTRIBUTE_READONLY` 清除、单次重试与安全恢复），全部测试仍严禁操作真实用户目录，且未新增或替换 crate、未新增特性；P5 改动已提交至 `60df876`。
-
-2026-12-17 维护者追加授权 **P6**（`daemon` 后台调度、信号重载与发布交付），并确认按 [ADR-ENG-010](docs/adr/topics/engineering.md#adr-eng-010) 在 Linux 引入 `signal-hook 0.3.18`（`default-features = false`，仅 `SIGINT`/`SIGTERM` 标志注册）、在既有 Windows `windows-sys 0.101.0` 启用 `Win32_System_Console`（仅 `SetConsoleCtrlHandler`）。**`git commit` / `git push` 与真实用户目录操作仍需另行授权**。
+授权不包含操作真实用户目录、`git commit` / `git push` 或修改组织级工程规范仓库；新增或替换重要 Rust 库仍须另行获得维护者确认。后续工作须遵守现行产品契约、沙箱验证和安全边界，不以历史阶段说明扩大授权。
 
 ## 按任务阅读
 
