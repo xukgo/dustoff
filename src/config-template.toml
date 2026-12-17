@@ -15,6 +15,9 @@ safety_cooldown = "10m"
 ignore_marker = ".noclean"
 
 [logging]
+# 运行日志输出位置：file 写入并轮转日志文件；stdout 将预演日志写入标准输出。
+# 真实清理与 daemon 要求 file，以保证同步运行审计日志。
+output = "file"
 # 留空使用平台默认数据目录。运行日志按大小轮转，保留数不含活动文件。
 log_dir = ""
 max_log_size_mb = 10

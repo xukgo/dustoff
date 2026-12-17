@@ -56,7 +56,7 @@
 | 边界 | 已确认选型与职责 |
 | --- | --- |
 | daemon 退出 | Linux 用 signal-hook 的 flag 注册 SIGINT 和 SIGTERM。Windows 用已有 windows-sys 的 SetConsoleCtrlHandler 接收控制台 Ctrl+C。回调只设置退出请求，禁止执行清理、写日志或释放轮次资源。不得将控制台处理等同于原生服务停止通知 |
-| 运行日志 | tracing 产生事件，tracing-subscriber 分级和格式化，Dustoff 使用 Rust 标准库同步写入文件、按大小轮转，并按已证明归属的清单限制保留数量；清单以 serde 与 serde_json 读写，按句柄核验后流式解析（非恒定内存，已知限制见同一页面的运行日志归属节），不设固定上限，格式见[运行日志归属与轮转](../design/observability.md#运行日志归属与轮转)，不直接引入 file-rotate。禁止把历史 JSONL 接到轮转器或用日志回调返回值推定审计成功 |
+| 运行日志 | tracing 产生事件，tracing-subscriber 分级和格式化；缺省使用 Dustoff 标准库同步写入文件、按大小轮转，并按已证明归属的清单限制保留数量；预演可按 logging.output 选择 stdout 诊断输出。清单以 serde 与 serde_json 读写，按句柄核验后流式解析（非恒定内存，已知限制见同一页面的运行日志归属节），不设固定上限，格式见[运行日志归属与轮转](../design/observability.md#运行日志归属与轮转)，不直接引入 file-rotate。禁止把历史 JSONL 接到轮转器或用日志回调返回值推定审计成功 |
 | 时间戳 | 复用 humantime 输出 RFC3339 UTC 时间戳。闲置判断使用原始时间精度，不解析展示字符串反推。无需直接引入 chrono |
 | 错误 | thiserror 定义可判别错误，标准库 Result 传播，保留底层原因及操作上下文。入口转换退出状态，不直接依赖 anyhow |
 | 测试 | tempfile 仅为开发依赖。使用 TempDir 隔离项目、链接目标、配置、锁、运行日志和历史，禁止访问真实用户目录 |

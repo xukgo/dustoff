@@ -65,10 +65,19 @@ struct RawConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawLogging {
+    output: Option<String>,
     log_dir: Option<String>,
     history_file: Option<String>,
     max_log_size_mb: Option<u64>,
     max_log_files: Option<usize>,
+}
+
+/// 预演诊断日志的输出位置。真实清理始终要求 file，以保留同步审计日志。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LogOutput {
+    #[default]
+    File,
+    Stdout,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +104,7 @@ pub struct Snapshot {
     pub config_path: PathBuf,
     pub data_dir: PathBuf,
     pub log_dir: PathBuf,
+    pub log_output: LogOutput,
     pub history_path: PathBuf,
     pub log_max_bytes: u64,
     /// 保留的已登记轮转文件数量（至少为 1）。
@@ -378,6 +388,16 @@ pub fn parse_snapshot(
     let custom_rules = validate_rules(raw.custom_rules.unwrap_or_default())?;
 
     let logging = raw.logging.unwrap_or_default();
+    let log_output = match logging.output.as_deref().unwrap_or("file") {
+        "file" => LogOutput::File,
+        "stdout" => LogOutput::Stdout,
+        value => {
+            return Err(invalid(
+                "logging.output",
+                format!("必须是 file 或 stdout，当前为 {value:?}"),
+            ));
+        }
+    };
     let log_max_bytes_mb = logging.max_log_size_mb.unwrap_or(10);
     if log_max_bytes_mb < 1 {
         return Err(invalid("logging.max_log_size_mb", "必须不小于 1"));
@@ -430,6 +450,7 @@ pub fn parse_snapshot(
         config_path,
         data_dir,
         log_dir,
+        log_output,
         history_path,
         log_max_bytes,
         log_max_files,
@@ -788,9 +809,41 @@ mod tests {
         assert_eq!(snap.cooldown, Duration::from_secs(600));
         assert_eq!(snap.ignore_markers, vec![".noclean".to_owned()]);
         assert_eq!(snap.log_max_bytes, 10 * 1024 * 1024);
+        assert_eq!(snap.log_output, LogOutput::File);
         assert_eq!(
             snap.history_path,
             home().join(".local/share/dustoff/history.jsonl")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn logging_output_accepts_file_or_stdout_only() -> Result<(), ConfigError> {
+        assert_eq!(
+            parse(
+                r#"scan_roots = ["~/d"]
+[logging]
+output = "stdout""#
+            )?
+            .log_output,
+            LogOutput::Stdout
+        );
+        assert_eq!(
+            parse(
+                r#"scan_roots = ["~/d"]
+[logging]
+output = "file""#
+            )?
+            .log_output,
+            LogOutput::File
+        );
+        assert!(
+            parse(
+                r#"scan_roots = ["~/d"]
+[logging]
+output = "stderr""#
+            )
+            .is_err()
         );
         Ok(())
     }

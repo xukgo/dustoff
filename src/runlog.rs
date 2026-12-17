@@ -864,6 +864,25 @@ pub fn install(
     subscriber(log, verbose, io::stderr).try_init()
 }
 
+/// 安装仅写标准输出的诊断订阅者，用于 logging.output = stdout 的预演。
+pub fn install_stdout(verbose: bool) -> Result<(), tracing_subscriber::util::TryInitError> {
+    let level = if verbose {
+        LevelFilter::DEBUG
+    } else {
+        LevelFilter::INFO
+    };
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(io::stdout)
+                .without_time()
+                .with_ansi(false)
+                .with_target(false)
+                .with_filter(level),
+        )
+        .try_init()
+}
+
 /// 诊断订阅者：终端层（默认 WARN 及以上，`verbose` 时 DEBUG 及以上）与运行日志层（INFO 及以上）。
 ///
 /// 一条诊断事件经 `tracing` 同时到达两层，各一次：终端诊断的唯一出口是终端层，运行日志的唯一出口是日志层。

@@ -9,6 +9,8 @@ Dustoff 是一个 Rust 编写的 Linux / Windows 开发目录构建产物清理�
 3. 查看帮助：`cargo run -- --help`；查询显式配置对应的历史：`cargo run -- -c /path/to/sandbox/config.toml history --json`。`init` 会写入配置文件；真实清理会永久删除符合条件的产物，使用前须核对配置并完成预演。
 4. 构建与检查命令见[工程基线](docs/engineering/build-and-release.md)。
 
+运行日志默认写入配置的 logging.log_dir。仅预演命令可将 [logging].output 设为 "stdout"，把运行日志事件写到标准输出；预演报告也使用标准输出，因此两者会混合。真实清理和 daemon 必须使用 output = "file"，以保留同步运行审计日志。
+
 ## 文档入口
 
 - [设计入口](docs/design/index.md)：产品边界、架构、命令契约和验收导航。

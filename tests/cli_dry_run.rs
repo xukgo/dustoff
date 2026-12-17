@@ -34,6 +34,54 @@ fn dry_run_lists_expired_candidates_and_changes_nothing() -> TestResult {
 }
 
 #[test]
+fn stdout_log_output_keeps_dry_run_logs_off_the_log_files() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let config = sandbox
+        .default_config_body()
+        .replace("[logging]", "[logging]\noutput = 'stdout'");
+    sandbox.write_config(&config)?;
+    build_expired_projects(&sandbox)?;
+
+    let output = sandbox.dry_run()?;
+    let (stdout, stderr) = text(&output);
+    assert_eq!(code(&output), 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stdout.contains("预演开始"),
+        "日志事件应输出到 stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("demo-rs/target"),
+        "预演报告仍应输出: {stdout}"
+    );
+    assert!(
+        !sandbox.log_dir().join("dustoff.log").exists(),
+        "stdout 模式不得创建运行日志文件"
+    );
+    Ok(())
+}
+
+#[test]
+fn stdout_log_output_is_rejected_for_real_cleanup_and_daemon() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let config = sandbox
+        .default_config_body()
+        .replace("[logging]", "[logging]\noutput = 'stdout'");
+    sandbox.write_config(&config)?;
+    build_expired_projects(&sandbox)?;
+    let before = snapshot(&sandbox.projects())?;
+
+    for args in [vec!["run"], vec!["daemon", "--dry-run"], vec!["daemon"]] {
+        let output = sandbox.dustoff(&args)?;
+        assert_eq!(code(&output), 1, "{args:?}: {}", text(&output).1);
+        assert!(text(&output).1.contains("logging.output"), "{args:?}");
+        assert!(text(&output).0.is_empty(), "{args:?}");
+    }
+    assert_eq!(snapshot(&sandbox.projects())?, before);
+    assert!(!sandbox.log_dir().join("dustoff.log").exists());
+    Ok(())
+}
+
+#[test]
 fn deep_fresh_file_keeps_the_whole_artifact() -> TestResult {
     let sandbox = Sandbox::new()?;
     sandbox.write_config(&sandbox.default_config_body())?;

@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use crate::cli::{Cli, Command};
-use crate::config::{self, INSTANCE_LOCK_NAME, LOG_LOCK_NAME, Snapshot};
+use crate::config::{self, INSTANCE_LOCK_NAME, LOG_LOCK_NAME, LogOutput, Snapshot};
 use crate::discovery::{self, IssueKind, Source as DiscoverySource};
 use crate::display;
 use crate::evaluate::{self, Outcome, ProtectedSet, SkipKind, Verdict};
@@ -162,24 +162,33 @@ fn run_dry_with(snap: &Snapshot, admitted: Admitted<'_>, log_sink: LogSink<'_>) 
         }
     };
 
-    let runlog = match RunLog::open(
-        &snap.log_dir,
-        snap.log_max_bytes,
-        snap.log_max_files,
-        &snap.reserved_non_log_files(),
-    ) {
-        Ok(log) => Some(log),
-        Err(err) => {
-            eprintln!(
-                "WARN 运行日志不可用，本次预演继续（不影响结果判定）: {}",
-                display::escape_control(&err.to_string())
-            );
-            None
+    let runlog = if snap.log_output == LogOutput::Stdout {
+        None
+    } else {
+        match RunLog::open(
+            &snap.log_dir,
+            snap.log_max_bytes,
+            snap.log_max_files,
+            &snap.reserved_non_log_files(),
+        ) {
+            Ok(log) => Some(log),
+            Err(err) => {
+                eprintln!(
+                    "WARN 运行日志不可用，本次预演继续（不影响结果判定）: {}",
+                    display::escape_control(&err.to_string())
+                );
+                None
+            }
         }
     };
     let _slot_clear = match log_sink {
         LogSink::InstallOnce { verbose } => {
-            if runlog::install(runlog.as_ref(), verbose).is_err() {
+            let installed = if snap.log_output == LogOutput::Stdout {
+                runlog::install_stdout(verbose)
+            } else {
+                runlog::install(runlog.as_ref(), verbose)
+            };
+            if installed.is_err() {
                 eprintln!("WARN 诊断订阅者已存在，本次运行日志输出可能不完整。");
             }
             SlotClear(None)
@@ -292,6 +301,12 @@ fn run_real(config_path: Option<&Path>, verbose: bool) -> u8 {
         Ok(snap) => snap,
         Err(err) => return command_error(err),
     };
+    if snap.log_output == LogOutput::Stdout {
+        return command_error(
+            "配置无效 [logging.output]: 真实清理需要文件运行日志，请使用 output = \"file\""
+                .to_owned(),
+        );
+    }
     let Ok(admitted) = admit_snapshot(&snap, "清理") else {
         return EXIT_OVERALL;
     };
@@ -571,6 +586,12 @@ fn run_daemon(config_path: Option<&Path>, dry_run: bool, verbose: bool) -> u8 {
         Ok(snap) => snap,
         Err(err) => return command_error(err),
     };
+    if initial_snap.log_output == LogOutput::Stdout {
+        return command_error(
+            "配置无效 [logging.output]: daemon 当前要求文件运行日志，请使用 output = \"file\""
+                .to_owned(),
+        );
+    }
     let mode_label = if dry_run { "预演" } else { "清理" };
     if admit_snapshot(&initial_snap, mode_label).is_err() {
         return EXIT_OVERALL;
@@ -607,6 +628,15 @@ fn run_daemon(config_path: Option<&Path>, dry_run: bool, verbose: bool) -> u8 {
                 }
             },
         };
+        if snap.log_output == LogOutput::Stdout {
+            eprintln!(
+                "ERROR 配置无效 [logging.output]: daemon 当前要求文件运行日志，请使用 output = \"file\""
+            );
+            if signals.wait_interval(last_interval) {
+                break;
+            }
+            continue;
+        }
         let Ok(admitted) = admit_snapshot(&snap, mode_label) else {
             if signals.wait_interval(last_interval) {
                 break;
