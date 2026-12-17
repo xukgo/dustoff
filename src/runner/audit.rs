@@ -1,5 +1,6 @@
-//! 审计轮次的资源与顺序。P4 只在测试中交付已知结果，没有产品删除入口。
+//! 审计轮次的资源与顺序。
 use crate::config::{INSTANCE_LOCK_NAME, LOG_LOCK_NAME, Snapshot};
+use crate::execute::ExecOutcome;
 use crate::history::{
     self, Status,
     audit::{Journal, Outcome, Subject},
@@ -9,7 +10,7 @@ use crate::runlog::RunLog;
 use std::io;
 
 #[derive(Debug, thiserror::Error)]
-enum Error {
+pub(crate) enum Error {
     #[error("{0}正忙，本轮跳过")]
     Busy(&'static str),
     #[error("运行文件冲突: {0}")]
@@ -20,6 +21,8 @@ enum Error {
     History(#[from] history::Error),
     #[error(transparent)]
     Log(#[from] crate::runlog::LogError),
+    #[error("运行日志失效: {0}")]
+    LogDegraded(String),
     #[error("修改前审计检查失败: {0}")]
     Before(#[from] io::Error),
     #[error("{path} 的结果 {status:?} 未能确认追加，存在审计缺口: {source}")]
@@ -30,8 +33,15 @@ enum Error {
     },
 }
 
+#[derive(Debug)]
+pub(crate) enum CandidateStep {
+    Skipped(String),
+    FailedNoRecord(String),
+    Recorded(Outcome),
+}
+
 // 字段按声明顺序释放。取得第三把锁之前不打开运行日志。
-struct Round<'a> {
+pub(crate) struct Round<'a> {
     log: RunLog,
     journal: Journal<'a>,
     _directory: LockGuard,
@@ -39,7 +49,7 @@ struct Round<'a> {
     stopped: bool,
 }
 impl<'a> Round<'a> {
-    fn open(snap: &'a Snapshot) -> Result<Self, Error> {
+    pub(crate) fn open(snap: &'a Snapshot) -> Result<Self, Error> {
         snap.check_run_file_conflicts().map_err(Error::Conflict)?;
         let Acquire::Held(instance) = lock::acquire_exclusive(&snap.data_dir, INSTANCE_LOCK_NAME)?
         else {
@@ -67,19 +77,64 @@ impl<'a> Round<'a> {
             stopped: false,
         })
     }
+
+    pub(crate) fn log(&self) -> &RunLog {
+        &self.log
+    }
+
     /// 闭包只在开始事件和历史均已确认后调用。已发生的结果优先独立提交。
+    #[cfg(test)]
     fn candidate(
         &mut self,
         subject: &Subject<'_>,
         finish: impl FnOnce() -> Outcome,
     ) -> Result<(), Error> {
+        let mut owned = Subject {
+            project_root: subject.project_root,
+            artifact_path: subject.artifact_path,
+            project_type: subject.project_type,
+            source: subject.source,
+            idle: subject.idle,
+        };
+        match self.run_candidate(&mut owned, |_| (ExecOutcome::Recorded(finish()), None))? {
+            CandidateStep::Recorded(_)
+            | CandidateStep::Skipped(_)
+            | CandidateStep::FailedNoRecord(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn run_candidate(
+        &mut self,
+        subject: &mut Subject<'_>,
+        run: impl FnOnce(&dyn Fn() -> Result<(), String>) -> (ExecOutcome, Option<std::time::Duration>),
+    ) -> Result<CandidateStep, Error> {
         self.begin()?;
         self.log
             .confirm_event(&format!("INFO 候选开始 {}", subject.artifact_path))?;
         self.journal.check()?;
-        self.commit(subject, finish())
+        let log_ok = || self.log.failure().map_or(Ok(()), Err);
+        let (outcome, final_idle) = run(&log_ok);
+        if let Some(idle) = final_idle {
+            subject.idle = idle;
+        }
+        match outcome {
+            ExecOutcome::LogFailedBeforeStart(reason) => Err(Error::LogDegraded(reason)),
+            ExecOutcome::SkippedBeforeStart(reason) => {
+                self.stopped = false;
+                Ok(CandidateStep::Skipped(reason))
+            }
+            ExecOutcome::FailedBeforeStart(reason) => {
+                self.stopped = false;
+                Ok(CandidateStep::FailedNoRecord(reason))
+            }
+            ExecOutcome::Recorded(outcome) => {
+                self.commit(subject, outcome.clone())?;
+                Ok(CandidateStep::Recorded(outcome))
+            }
+        }
     }
-    fn locked(&mut self, subject: &Subject<'_>) -> Result<(), Error> {
+
+    pub(crate) fn locked(&mut self, subject: &Subject<'_>) -> Result<(), Error> {
         self.begin()?;
         self.commit(
             subject,
@@ -91,8 +146,9 @@ impl<'a> Round<'a> {
             },
         )
     }
+
     /// 汇总写入期间仍持有三把锁，返回后才释放。
-    fn finish(mut self, summary: &str) -> Result<(), Error> {
+    pub(crate) fn finish(mut self, summary: &str) -> Result<(), Error> {
         self.begin()?;
         self.log
             .confirm_event(&format!("INFO 轮末汇总 {summary}"))?;

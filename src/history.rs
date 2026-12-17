@@ -6,10 +6,6 @@ use std::fs::TryLockError;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "P4 在沙箱验证写入端，P5 才开放真实轮次")
-)]
 pub mod audit;
 
 const GAP: &str = "[measurement_incomplete]";

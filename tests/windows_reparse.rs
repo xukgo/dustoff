@@ -88,6 +88,10 @@ impl Env {
     }
 
     fn dry_run(&self) -> io::Result<Output> {
+        self.run(&["run", "--dry-run"])
+    }
+
+    fn run(&self, args: &[&str]) -> io::Result<Output> {
         let config = self.root().join("config.toml");
         fs::write(
             &config,
@@ -103,7 +107,7 @@ impl Env {
             .env("APPDATA", self.root().join("local"))
             .arg("-c")
             .arg(&config)
-            .args(["run", "--dry-run"])
+            .args(args)
             .current_dir(self.root())
             .output()
     }
@@ -445,4 +449,170 @@ fn cross_project_closed_suggestions_block_nested_licenses() -> TestResult {
     }
     assert_eq!(tree_state(&root)?, before);
     Ok(())
+}
+
+#[test]
+fn real_run_preserves_internal_junction_and_sentinel() -> TestResult {
+    let env = Env::new()?;
+    let demo = env.root().join("projects/demo");
+    cargo_project(&demo)?;
+    let sentinel = env.sentinel()?;
+    make_junction(&demo.join("target/cache"), &sentinel)?;
+    age_tree(&demo)?;
+    let before = sentinel_state(&sentinel)?;
+
+    let output = env.run(&["run"])?;
+    let (out, err) = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{out}{err}");
+    assert!(!demo.join("target/debug/a.bin").exists());
+    assert!(demo.join("target/cache").exists(), "Junction 入口须保留");
+    assert_eq!(sentinel_state(&sentinel)?, before, "哨兵内容不得改动");
+
+    let hist_out = env.run(&["history", "--all", "--json"])?;
+    let (hout, herr) = text(&hist_out);
+    assert_eq!(hist_out.status.code(), Some(0), "{hout}{herr}");
+    assert!(hout.contains("\"cleaned\""), "{hout}");
+    Ok(())
+}
+
+#[test]
+fn real_run_clears_single_link_readonly_and_preserves_multi_link_readonly() -> TestResult {
+    let env = Env::new()?;
+    let single = env.root().join("projects/single");
+    cargo_project(&single)?;
+    let ro = single.join("target/debug/ro.bin");
+    fs::write(&ro, b"single-ro")?;
+    let mut ro_perm = fs::metadata(&ro)?.permissions();
+    ro_perm.set_readonly(true);
+    fs::set_permissions(&ro, ro_perm)?;
+
+    let shared = env.root().join("projects/shared");
+    cargo_project(&shared)?;
+    let keep = env.root().join("sentinel/keep_ro.bin");
+    fs::write(&keep, b"shared-ro-payload")?;
+    let shared_link = shared.join("target/debug/shared.bin");
+    fs::hard_link(&keep, &shared_link)?;
+    let mut shared_perm = fs::metadata(&keep)?.permissions();
+    shared_perm.set_readonly(true);
+    fs::set_permissions(&keep, shared_perm)?;
+
+    age_tree(&env.root().join("projects"))?;
+
+    let output = env.run(&["run"])?;
+    let (out, err) = text(&output);
+    let keep_still_ro = fs::metadata(&keep)?.permissions().readonly();
+    let hist = env.run(&["history", "--all", "--json"])?;
+    let (hout, herr) = text(&hist);
+    clear_readonly_for_cleanup(&keep);
+
+    assert_eq!(output.status.code(), Some(0), "{out}{err}");
+    assert_eq!(hist.status.code(), Some(0), "{hout}{herr}");
+    assert!(
+        hout.contains("\"deleted\"") && hout.contains("\"cleaned\""),
+        "{hout}"
+    );
+    assert!(!single.join("target").exists(), "单链接只读文件须重试删除");
+    assert!(
+        keep.exists() && shared_link.exists(),
+        "多硬链接只读文件须选择性保留"
+    );
+    assert!(keep_still_ro, "多硬链接另一入口的只读属性不得被清除");
+    Ok(())
+}
+
+#[test]
+fn real_run_sharing_violation_keeps_readonly_attribute() -> TestResult {
+    let env = Env::new()?;
+    let busy = env.root().join("projects/busy");
+    cargo_project(&busy)?;
+    let locked = busy.join("target/debug/locked.bin");
+    fs::write(&locked, b"held")?;
+    let mut perm = fs::metadata(&locked)?.permissions();
+    perm.set_readonly(true);
+    fs::set_permissions(&locked, perm)?;
+    age_tree(&busy)?;
+
+    let guard = OpenOptions::new().read(true).share_mode(0).open(&locked)?;
+
+    let output = env.run(&["run"])?;
+    let (out, err) = text(&output);
+    let still_ro = fs::metadata(&locked)?.permissions().readonly();
+    drop(guard);
+    clear_readonly_for_cleanup(&locked);
+
+    assert_eq!(output.status.code(), Some(2), "{out}{err}");
+    assert!(locked.exists());
+    assert!(still_ro, "共享冲突不得清除只读属性");
+    Ok(())
+}
+
+#[test]
+fn real_run_cargo_build_lock_records_skipped_locked() -> TestResult {
+    let env = Env::new()?;
+    let project = env.root().join("projects/live");
+    cargo_build::while_building(env.root(), &project, || {
+        age_tree(&project)?;
+        let before = tree_state(&project)?;
+        let output = env.run(&["run"])?;
+        let (out, err) = text(&output);
+        assert_eq!(output.status.code(), Some(0), "{out}{err}");
+        assert_eq!(tree_state(&project)?, before);
+        Ok(())
+    })?;
+    let hist = env.run(&["history", "--all", "--json"])?;
+    let (hout, herr) = text(&hist);
+    assert_eq!(hist.status.code(), Some(0), "{hout}{herr}");
+    assert!(hout.contains("\"skipped_locked\""), "{hout}");
+    Ok(())
+}
+
+#[test]
+fn real_run_long_unicode_path_and_shared_hardlink_accounting() -> TestResult {
+    let env = Env::new()?;
+    let a = env.root().join("projects/hl_a");
+    let b = env.root().join("projects/hl_b");
+    cargo_project(&a)?;
+    cargo_project(&b)?;
+
+    let seg = "中文子目录名很长很长用于超过两百六";
+    let mut deep = a.join("target/debug/deps");
+    for _ in 0..8 {
+        deep = deep.join(seg);
+    }
+    fs::create_dir_all(&deep)?;
+    fs::write(deep.join("deep.bin"), vec![b'd'; 4096])?;
+
+    let shared_len = 524_288usize;
+    let sa = a.join("target/debug/shared_win.bin");
+    let sb = b.join("target/debug/shared_win.bin");
+    fs::write(&sa, vec![b's'; shared_len])?;
+    fs::hard_link(&sa, &sb)?;
+    age_tree(&env.root().join("projects"))?;
+
+    let output = env.run(&["run"])?;
+    let (out, err) = text(&output);
+    assert_eq!(output.status.code(), Some(0), "{out}{err}");
+    assert!(!a.join("target").exists());
+    assert!(!b.join("target").exists());
+
+    let hist = env.run(&["history", "--all", "--json"])?;
+    let (hout, herr) = text(&hist);
+    assert_eq!(hist.status.code(), Some(0), "{hout}{herr}");
+    let parsed: serde_json::Value = serde_json::from_str(&hout)?;
+    let expected_total = (64 * 1024 * 2 + 4096 + shared_len) as u64;
+    assert_eq!(
+        parsed["summary"]["reclaimed_bytes"].as_u64(),
+        Some(expected_total),
+        "{parsed}"
+    );
+    Ok(())
+}
+
+#[expect(clippy::permissions_set_readonly_false)]
+fn clear_readonly_for_cleanup(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perm = meta.permissions();
+        perm.set_readonly(false);
+        let _ = fs::set_permissions(path, perm);
+    }
 }

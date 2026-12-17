@@ -9,6 +9,7 @@
 //! 无法在当前平台核验的能力返回错误，调用方必须按“无法判定”处理（fail closed）。
 
 pub mod checked_file;
+pub mod delete;
 
 use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io;

@@ -12,8 +12,8 @@
 
 | 项目 | 当前值 |
 | --- | --- |
-| 基线提交 | `2ac0251`（P0–P3 实现）；设计基线 `c81a6c6` |
-| 实施范围 | P0–P4，初始化、历史查询、审计沙箱及`run --dry-run` 完整流程；第一轮专项修复（R01–R10）及后续复审修复与简化 |
+| 基线提交 | `26215b0`（P4 交付）；设计基线 `c81a6c6` |
+| 实施范围 | P0–P5，配置与预演、`init`、`history`、审计写作端、受限永久删除与真实单轮 `dustoff run`；P6（`daemon`、信号重载与发布交付）未授权 |
 | 执行环境 | Ubuntu 24.04 系统，内核 5.15.0-198-generic，x86_64，远程 devspace 工作区 |
 | 日常稳定版 | `rustc 1.94.0`（stable） |
 | 最低支持版 | `rustc 1.90.0`（MSRV，`rust-version = "1.90.0"`） |
@@ -27,12 +27,12 @@
 | `cargo fmt --all --check` | Linux，stable 1.94.0 | 通过 |
 | `cargo +1.94.0 clippy --locked --all-targets -- -D warnings` | Linux，stable 1.94.0 | 通过 |
 | `cargo +1.94.0 clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings` | 交叉 Windows，stable 1.94.0 | 通过（仅静态检查） |
-| `cargo +1.94.0 test --locked` | Linux，stable 1.94.0 | 通过：单元 167，初始化与历史 7，CLI 集成 29，回归 29，第二轮及后续修复 25，访问轨迹 6，绑定挂载 27，归属清单 55，验证缺口 9，共 354 通过、0 忽略。Windows 集成单独执行 |
-| `cargo +1.90.0 test --locked` | Linux，MSRV 1.90.0 | 通过：354（同上分布，0 忽略） |
+| `cargo +1.94.0 test --locked` | Linux，stable 1.94.0 | 通过：单元 177，初始化与历史 7，CLI 预演集成 29，P5 真实清理集成 9，回归 29，第二轮及后续修复 25，访问轨迹 6，绑定挂载 27，归属清单 55，验证缺口 9，共 363 通过、0 忽略。Windows 集成单独执行 |
+| `cargo +1.90.0 test --locked` | Linux，MSRV 1.90.0 | 通过：363（同上分布，0 忽略） |
 | `cargo +1.90.0 build --locked` | Linux，MSRV 1.90.0 | 通过 |
 | `cargo +1.94.0 build --release --locked` | Linux，stable 1.94.0 | 通过 |
 | `cargo +1.94.0 check --locked --all-targets --target x86_64-pc-windows-gnu` | 交叉 Windows，stable 1.94.0 | 通过（仅编译检查） |
-| 锁定依赖交叉构建单元测试、history 与 windows_reparse，原生串行执行 | Windows AMD64 NTFS，Rust 1.94.0 / 1.90.0 GNU | 各 112 项单元、6 项初始化与历史集成、8 项 Windows 专项集成通过，0 忽略 |
+| 锁定依赖交叉构建单元测试、history 与 windows_reparse，原生串行执行 | Windows AMD64 NTFS，Rust 1.94.0 / 1.90.0 GNU | 各 121 项单元、6 项初始化与历史集成、13 项 Windows 专项集成通过（共 140 项，0 忽略） |
 | `cargo +1.94.0 tree --locked` | Linux | 依赖图中无 tokio |
 | `git diff --check` 与新增未跟踪文件空白检查 | 仓库 | 通过 |
 | `check-docs.mjs . --strict-warnings --check-code-refs` | 文档 | 0 错误；1 告警为 `docs/frd.md` 末尾空行（原始 FRD，受保护）；1 建议为 `docs/design/verification.md` 超软预算 |
@@ -60,6 +60,22 @@
 | P4-01 | 九字段严格类型与取值校验（对象形式状态/来源、含 NUL 路径、非法闰日/毫秒时间戳、缺键/重复键/多键、失败或锁拦截带非零释放字节），对照合法九字段记录 | 已修复并复核通过：`history::tests::strict_record_shape_and_reason_rules`、`history::audit::tests::invalid_tail_and_invalid_outcomes_are_rejected_without_writing`、Linux 发布版（15 项非法 + 3 项正例）与 Windows 两版 CLI 均退出 2、总计 0 且 `incomplete=true`；写入端拒绝该坏尾行并保留原文 |
 | P4-02 | 持锁后与写入前尾行及行界逐次核验（Linux 外部句柄等长改写末行换行为空格；Windows 不截断的外部句柄覆写） | 已修复并复核通过：Linux 经 `equal_length_tail_change_is_rejected_before_append` 与 `candidate_append_rechecks_an_equal_length_changed_tail` 确认在开始前与追加前停止并保留原文；Windows 经 `candidate_mandatory_lock_blocks_external_equal_length_overwrite` 确认强制锁返回错误 33 阻止外部覆写，且持锁句柄行界失配时停止追加 |
 | P4-03 | 错误摘要与 `[measurement_incomplete]` 独立校验（无原因的 `unknown`、`failed`、`partial` 及非法标记前缀），对照合法含原因记录 | 已修复并复核通过：写入端 `Journal::append` 在落盘前拒绝并保留空文件，进入粘性停止；Linux 发布版与 Windows 两版 CLI 对非法记录均退出 2 且不计入有效统计，合法带原因的 `unknown` 退出 0 且 `incomplete=true` |
+
+### P5 受限删除与真实清理（2026-12-17）
+
+- Linux 双版本（1.94.0 与 1.90.0）：`tests/p5_real_run.rs` 9 项集成用例、单元 `platform::delete::tests`、`execute::tests` 与 `evaluate::tests::evaluate_all_skips_both_overlapping_candidates_and_keeps_independent` 全部通过（全量各 363 项，0 忽略）。覆盖：`exclude_paths` / `.noclean` 选择性清理、`unshare -Urm` 绑定挂载边界保护与多独立扫描根、共享硬链接最后链接计量（成功只计一次；部分失败记 0 且退出 2）、候选中运行文件（`history.jsonl`、`dustoff.lock`、`config.toml`、`dustoff.log`、`dustoff-log.lock`）保留、真实 `cargo build` 持锁记录 `skipped_locked`、锁竞争退出 0 不删、运行日志目录占用退出 1、历史追加 `EIO` 停止后续候选退出 1、`unlinkat` `EIO` 记为 `unknown`（带 `[measurement_incomplete]` 且退出 2，继续处理独立候选）、符号链接/未计划条目/新标记竞态，以及清理后 `run --dry-run` 只读回归。
+- Windows 双版本（1.94.0 与 1.90.0）：121 项单测与 13 项 `windows_reparse`（新增 5 项真实 `run` 用例）与 6 项 `history` 原生通过（0 忽略）。覆盖：NTFS 句柄步进防穿透、内部 Junction 保留及映射目标变化拦截（`execute::tests::junction_target_change_between_planning_and_execution_is_refused`）、单链接只读属性清除/重试删除、失败后恢复与新硬链接阻止恢复（`platform::delete::tests`）、多硬链接只读文件选择性保留（`Status::Cleaned` 且外部哨兵只读位不变）、共享冲突（`ERROR_SHARING_VIOLATION`）不清除只读位、真实 Cargo 构建锁记为 `skipped_locked`、长 Unicode 路径（>260）与跨候选共享硬链接最后链接单次计量。
+
+### P5 独立准出复核（2026-12-17）
+
+**审查结论：PASS WITH NOTES（准予进入 P5 交付收尾；保留既有平台已知限制，P6 仍待另行授权）。**
+
+| 审查项 | 条件与对抗复现 | 复核结果 |
+| --- | --- | --- |
+| 审计路径与叶子编码边界 | Linux 发布版在同轮混合非法 UTF-8 候选根、字面 `U+FFFD` 候选根与含非法字节叶子的合法候选 | 非法 UTF-8 候选跳过不删且不写历史（退出 2）；字面 `U+FFFD` 与含非 UTF-8 叶子候选正常删除并入账 |
+| 候选内多硬链接与外指符号链接 | 候选内双硬链接（100,000 B）配外指哨兵文件的符号链接 | 仅删符号链接本身，哨兵内容不变，释放量精确计 100,000 B |
+| `ENOENT` vs `EIO` 分类及日志中途故障 | `strace` 注入 `unlinkat` `ENOENT`、`dustoff.log` 中途 `write` `EIO` | `ENOENT` 归入 `failed`（无 `[measurement_incomplete]`，退出 2）；日志中途 `EIO` 在退出前阻断后续候选（退出 1） |
+| 损坏/无换行历史尾行衔接 | Linux 发布版与 Windows 双版本（1.94.0 / 1.90.0）分别以损坏无换行尾行与合法无换行尾行触发真实 `run` | 损坏尾行在删除前拒绝并保留原文（退出 1）；合法无换行尾行自动补换行追加、Windows 下同步验证 `custom_rules` + `exclude_paths` + Junction 保留 + 单链接只读重试清除，随后 `history --all --json` 与 `run --dry-run` 均通过 |
 
 ### Windows 原生复核（2026-12-17）
 
@@ -109,7 +125,11 @@ Task 2.1 两版均用对应的官方 Windows GNU 工具链（发行清单 SHA-25
 | 初始化和配置保护 | [初始化](../design/api-contract.md#配置路径与初始化) | `tests/history.rs`、`src/platform/checked_file.rs` | U、I、R | 双平台通过 |
 | 共享锁和全文件统计 | [查询结果](../design/api-contract.md#历史查询结果) | `tests/history.rs`、`src/history.rs` | U、I、R | 双平台通过 |
 | 三锁、开始事件与逐条追加 | [追加确认](../design/observability.md#历史追加成功判据) | `src/runner/audit.rs`、`src/history/audit.rs` | U、R | 双平台已知结果通过 |
-| 未接通命令不误报成功 | [命令分流](../design/api-contract.md#命令分流与生命周期) | `tests/cli_dry_run.rs` 真实 run 与 daemon 用例 | I | 已覆盖 |
+| 未接通命令不误报成功 | [命令分流](../design/api-contract.md#命令分流与生命周期) | `tests/cli_dry_run.rs` 真实 run 校验与 `daemon` 未接通拒绝用例 | I | 已覆盖（P5 已接通 `run`，`daemon` 仍拒） |
+| 受限永久删除、选择性清理与临删复核 | [评估与执行交接](../design/cleanup-safety.md#评估与执行交接)、[重叠候选与删除前复核](../design/cleanup-safety.md#重叠候选与删除前复核) | `src/platform/delete.rs`、`src/execute.rs`、`src/evaluate.rs` 单元；`tests/p5_real_run.rs`、`tests/windows_reparse.rs` | U、I、R | 双平台沙箱通过 |
+| 硬链接最后链接实际释放计量与 `unknown` 归并 | [硬链接与释放量](../design/cleanup-safety.md#硬链接与释放量)、[删除结果未知](../design/observability.md#清理结果与成功次数) | `tests/p5_real_run.rs`（含 `unlinkat` `EIO` 注入）；`tests/windows_reparse.rs` | I、R | 双平台沙箱通过 |
+| Windows 只读单次重试、恢复与多链接保留 | [Windows 只读重试与硬链接](../design/cleanup-safety.md#windows-只读重试与硬链接) | `src/platform/delete.rs` 单元；`tests/windows_reparse.rs` 原生集成 | U、R | Windows 两版沙箱通过 |
+| 真实轮次运行日志与历史追加失败阻断 | [运行日志失效与恢复](../design/observability.md#运行日志失效与恢复)、[历史追加成功判据](../design/observability.md#历史追加成功判据) | `src/execute.rs`、`src/runner/audit.rs` 单元；`tests/p5_real_run.rs`（`write` `EIO` 注入与日志阻塞） | U、I | Linux 通过 |
 | 默认配置位置与相对 `XDG_CONFIG_HOME` 拒绝 | [配置路径与初始化](../design/api-contract.md#配置路径与初始化) | `tests/cli_dry_run.rs` 默认位置与相对路径用例（沙箱 HOME） | I | 已覆盖（Linux） |
 | 扫描根别名与不可核验主目录 | [扫描根准入](../design/api-contract.md#扫描根准入) | `tests/review_regressions.rs` 主目录别名用例；`tests/cli_dry_run.rs` 不可核验主目录用例 | I | 已覆盖（Linux） |
 | 运行日志归属清单、启动恢复与清退 | [运行日志归属与轮转](../design/observability.md#运行日志归属与轮转) | `tests/run_log_ownership.rs`（55 个）；`src/manifest.rs`、`src/runlog.rs` 单元 | I、U | Linux 已覆盖，Windows 已验证清单与 CLI 轮转 |
@@ -224,8 +244,8 @@ Task 2.1 两版均用对应的官方 Windows GNU 工具链（发行清单 SHA-25
 | Windows 重解析点 | 三个 Junction 用例原生通过。未知 tag 仅判定表覆盖 | 未知重解析点端到端行为待验证 |
 | 位置无法核实的扫描根保守停止全部候选 | `l03_unverifiable_alias_root_*` 与不存在根的对照已测；该保守范围比“只停止受影响候选”更宽，因为链接根的真实位置在不跟随链接的前提下无法证明 | 如维护者希望缩小范围，须另行裁决 |
 | 排除路径身份解析 | `resolve_exclusion_identities` 只读取配置中排除路径自身的元数据，并跟随链接以扩大排除范围；不读取排除目录内容 | 作为已知取舍记录；不属于扫描根的核验链 |
-| 真实清理与历史追加的衔接 | P4 仅使用已知结果，追加确认不保证断电持久性 | P5 接通后验证真实执行与停止边界 |
-| 真实删除、删除结果未知、受限只读重试 | P5 未授权实施 | 不适用于本轮 |
+| 真实清理与历史追加的衔接 | P5 已在 Linux 与 Windows 沙箱接通并覆盖三锁、开始/结果日志故障、审计缺口停止与实际字节计量 | 断电持久性与 Windows `SetFileInformationByHandle` `EIO` 故障注入未实测 |
+| 真实删除、删除结果未知、受限只读重试 | P5 已实现并通过双平台沙箱全量回归与独立准出复核；Linux 注入 `unlinkat` `EIO` 覆盖 `unknown` | 未知标签重解析点端到端与非 `EIO` 内核级故障未覆盖 |
 | daemon 调度、配置重载、信号退出 | P6 未授权实施 | 不适用于本轮 |
 
 ## 依赖资格现状

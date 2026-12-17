@@ -1,12 +1,8 @@
 //! 命令分发与单轮编排。
 //!
-//! 当前开放预演、初始化和只读历史查询。真实清理与调度保持关闭。
-//! 锁顺序：单实例锁 → 日志目录锁 → （真实模式的历史锁，P4 起接通）。释放按逆序进行。
+//! 开放 `run`（含 `--dry-run`）、`init` 和只读 `history`。`daemon` 调度仍未接通。
+//! 锁顺序：单实例锁 → 日志目录锁 → 真实模式的历史文件排他锁。释放按逆序进行。
 
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "P4 三锁编排仅用已知结果验证，真实清理入口仍关闭")
-)]
 mod audit;
 
 use std::path::Path;
@@ -14,9 +10,11 @@ use std::time::SystemTime;
 
 use crate::cli::{Cli, Command};
 use crate::config::{self, INSTANCE_LOCK_NAME, LOG_LOCK_NAME};
-use crate::discovery::{self, IssueKind};
+use crate::discovery::{self, IssueKind, Source as DiscoverySource};
 use crate::display;
-use crate::evaluate::{self, Outcome, ProtectedSet, Verdict};
+use crate::evaluate::{self, Outcome, ProtectedSet, SkipKind, Verdict};
+use crate::execute::{self, ExecOutcome};
+use crate::history::{self, Status};
 use crate::lock::{self, Acquire};
 use crate::mounts::{self, MountView};
 use crate::report;
@@ -36,7 +34,7 @@ pub fn dispatch(cli: Cli) -> u8 {
     let config = cli.config.as_deref();
     match cli.command {
         Command::Run { dry_run: true } => run_dry(config, cli.verbose),
-        Command::Run { dry_run: false } => not_wired("run（真实清理）", "P5"),
+        Command::Run { dry_run: false } => run_real(config, cli.verbose),
         Command::Daemon { .. } => not_wired("daemon", "P6"),
         Command::History { limit, all, json } => {
             history(config, if all { usize::MAX } else { limit }, json)
@@ -203,6 +201,281 @@ fn run_dry(config_path: Option<&Path>, verbose: bool) -> u8 {
     round.code
 }
 
+#[derive(Default)]
+struct RealSummary {
+    deleted: usize,
+    cleaned: usize,
+    partial: usize,
+    failed: usize,
+    unknown: usize,
+    skipped_locked: usize,
+    skipped: usize,
+    local_failed: bool,
+    incomplete: bool,
+    reclaimed_bytes: u128,
+}
+
+impl RealSummary {
+    fn record_history(&mut self, rec: &history::audit::Outcome) {
+        self.reclaimed_bytes += u128::from(rec.reclaimed_bytes);
+        self.incomplete |= rec.measurement_incomplete || rec.status == Status::Unknown;
+        match rec.status {
+            Status::Deleted => self.deleted += 1,
+            Status::Cleaned => self.cleaned += 1,
+            Status::Partial => {
+                self.partial += 1;
+                self.local_failed = true;
+            }
+            Status::Failed => {
+                self.failed += 1;
+                self.local_failed = true;
+            }
+            Status::Unknown => {
+                self.unknown += 1;
+                self.local_failed = true;
+            }
+            Status::SkippedLocked => self.skipped_locked += 1,
+        }
+    }
+
+    fn text(&self) -> String {
+        let succeeded = self.deleted + self.cleaned;
+        let size = u64::try_from(self.reclaimed_bytes)
+            .map(report::fmt_bytes)
+            .unwrap_or_else(|_| format!("{} B", self.reclaimed_bytes));
+        format!(
+            "成功 {succeeded}（整删 {} / 选择性 {}） | 部分清理 {} | 失败 {} | 结果未知 {} | 锁拦截 {} | 跳过 {} | 释放 {}",
+            self.deleted,
+            self.cleaned,
+            self.partial,
+            self.failed,
+            self.unknown,
+            self.skipped_locked,
+            self.skipped,
+            size
+        )
+    }
+}
+
+fn history_source(source: DiscoverySource) -> history::Source {
+    match source {
+        DiscoverySource::Builtin => history::Source::Kondo,
+        DiscoverySource::Custom => history::Source::Custom,
+    }
+}
+
+fn run_real(config_path: Option<&Path>, verbose: bool) -> u8 {
+    let snap = match config::load(config_path) {
+        Ok(snap) => snap,
+        Err(err) => return command_error(err),
+    };
+    let admitted = match Admitted::admit(&snap) {
+        Ok(admitted) => admitted,
+        Err(AdmitError::Boundary(reason)) => {
+            eprintln!(
+                "ERROR 无法建立排除边界，拒绝清理: {}",
+                display::escape_control(&reason)
+            );
+            return EXIT_OVERALL;
+        }
+        Err(AdmitError::ScanRoot(reason)) => {
+            eprintln!(
+                "ERROR 配置无效 [scan_roots]: {}",
+                display::escape_control(&reason)
+            );
+            return EXIT_OVERALL;
+        }
+    };
+
+    let mut round = match audit::Round::open(&snap) {
+        Ok(round) => round,
+        Err(audit::Error::Busy(which)) => {
+            eprintln!("WARN {which}正忙，本轮跳过。");
+            return EXIT_OK;
+        }
+        Err(err) => return command_error(err),
+    };
+    if runlog::install(Some(round.log()), verbose).is_err() {
+        eprintln!("WARN 诊断订阅者已存在，本次运行日志输出可能不完整。");
+    }
+
+    let protected = match ProtectedSet::build(&snap) {
+        Ok(set) => set,
+        Err(reason) => {
+            tracing::error!(
+                "无法建立运行文件保护，拒绝清理: {}",
+                display::escape_control(&reason)
+            );
+            return EXIT_OVERALL;
+        }
+    };
+
+    tracing::info!(scan_roots = snap.scan_roots.len(), "真实清理开始（run）");
+    let view = match mounts::load() {
+        Ok(view) => view,
+        Err(reason) => {
+            tracing::error!(
+                "无法取得挂载快照，无法建立绑定挂载保护判断，本轮未执行扫描: {}",
+                display::escape_control(&reason)
+            );
+            return EXIT_OVERALL;
+        }
+    };
+    let guard = admitted.prepare(&view);
+    let found = discovery::discover(&guard);
+    let outcomes = evaluate::evaluate_all(&guard, found.candidates, &protected, SystemTime::now());
+    for issue in &found.issues {
+        tracing::info!(
+            path = %display::show_path(&issue.path),
+            reason = %display::escape_control(&issue.reason),
+            "发现事项"
+        );
+    }
+
+    let mut summary = RealSummary {
+        local_failed: found.issues.iter().any(|i| i.kind == IssueKind::Error),
+        ..RealSummary::default()
+    };
+
+    for outcome in outcomes {
+        let shown = display::show_path(&outcome.candidate.path);
+        match outcome.verdict {
+            Verdict::Failed { reason } => {
+                tracing::warn!(path = %shown, reason = %display::escape_control(&reason), "候选局部故障");
+                summary.local_failed = true;
+            }
+            Verdict::Skipped {
+                kind: SkipKind::Overlap,
+                reason,
+            } => {
+                tracing::warn!(path = %shown, skip = SkipKind::Overlap.label(), reason = %display::escape_control(&reason), "候选跳过");
+                summary.skipped += 1;
+            }
+            Verdict::Skipped {
+                kind: SkipKind::Locked,
+                reason,
+            } => {
+                let (Some(project_root), Some(artifact_path)) = (
+                    outcome.candidate.project_root.to_str(),
+                    outcome.candidate.path.to_str(),
+                ) else {
+                    tracing::warn!(path = %shown, "审计路径无法无损表示为 Unicode，跳过该候选");
+                    summary.local_failed = true;
+                    continue;
+                };
+                tracing::info!(path = %shown, skip = SkipKind::Locked.label(), reason = %display::escape_control(&reason), "候选跳过");
+                let subject = history::audit::Subject {
+                    project_root,
+                    artifact_path,
+                    project_type: &outcome.candidate.type_label,
+                    source: history_source(outcome.candidate.source),
+                    idle: std::time::Duration::ZERO,
+                };
+                if let Err(err) = round.locked(&subject) {
+                    eprintln!("ERROR {}", display::escape_control(&err.to_string()));
+                    return EXIT_OVERALL;
+                }
+                summary.skipped_locked += 1;
+            }
+            Verdict::Skipped { kind, reason } => {
+                tracing::info!(path = %shown, skip = kind.label(), reason = %display::escape_control(&reason), "候选跳过");
+                summary.skipped += 1;
+            }
+            Verdict::Eligible(initial_plan) => {
+                let (Some(project_root), Some(artifact_path)) = (
+                    outcome.candidate.project_root.to_str(),
+                    outcome.candidate.path.to_str(),
+                ) else {
+                    tracing::warn!(path = %shown, "审计路径无法无损表示为 Unicode，跳过该候选");
+                    summary.local_failed = true;
+                    continue;
+                };
+                let mut subject = history::audit::Subject {
+                    project_root,
+                    artifact_path,
+                    project_type: &outcome.candidate.type_label,
+                    source: history_source(outcome.candidate.source),
+                    idle: initial_plan.idle,
+                };
+                let step = round.run_candidate(&mut subject, |log_ok| {
+                    match evaluate::prepare_execution(
+                        &guard,
+                        &outcome.candidate,
+                        &protected,
+                        SystemTime::now(),
+                    ) {
+                        evaluate::ExecutionPrep::Ready(exec_plan) => (
+                            execute::execute_plan(&guard, &exec_plan, log_ok),
+                            Some(exec_plan.idle),
+                        ),
+                        evaluate::ExecutionPrep::Skipped {
+                            kind: SkipKind::Locked,
+                            ..
+                        } => (
+                            ExecOutcome::Recorded(history::audit::Outcome {
+                                status: Status::SkippedLocked,
+                                reclaimed_bytes: 0,
+                                error: None,
+                                measurement_incomplete: false,
+                            }),
+                            None,
+                        ),
+                        evaluate::ExecutionPrep::Skipped { reason, .. } => {
+                            (ExecOutcome::SkippedBeforeStart(reason), None)
+                        }
+                        evaluate::ExecutionPrep::Failed { reason } => {
+                            (ExecOutcome::FailedBeforeStart(reason), None)
+                        }
+                    }
+                });
+                match step {
+                    Err(err) => {
+                        eprintln!("ERROR {}", display::escape_control(&err.to_string()));
+                        return EXIT_OVERALL;
+                    }
+                    Ok(audit::CandidateStep::Skipped(reason)) => {
+                        tracing::info!(path = %shown, reason = %display::escape_control(&reason), "临删复核跳过");
+                        summary.skipped += 1;
+                    }
+                    Ok(audit::CandidateStep::FailedNoRecord(reason)) => {
+                        tracing::warn!(path = %shown, reason = %display::escape_control(&reason), "临删复核局部故障");
+                        summary.local_failed = true;
+                    }
+                    Ok(audit::CandidateStep::Recorded(rec)) => {
+                        if let Some(err) = &rec.error {
+                            tracing::warn!(
+                                path = %shown,
+                                status = ?rec.status,
+                                reason = %display::escape_control(err),
+                                "候选清理结果"
+                            );
+                        }
+                        summary.record_history(&rec);
+                    }
+                }
+            }
+        }
+    }
+
+    let summary_text = summary.text();
+    println!("dustoff 清理汇总: {summary_text}");
+    if summary.incomplete {
+        println!("注意: 存在结果未知或计量缺口，累计释放量仅为已确认下界。");
+    }
+    if summary.local_failed {
+        println!("注意: 本轮存在局部故障，详情见日志与历史记录。");
+    }
+    if let Err(err) = round.finish(&summary_text) {
+        eprintln!("ERROR {}", display::escape_control(&err.to_string()));
+        return EXIT_OVERALL;
+    }
+    if summary.local_failed {
+        EXIT_LOCAL
+    } else {
+        EXIT_OK
+    }
+}
+
 /// 一轮扫描的最终呈现：标准输出与退出码。终端诊断不在这里：它们只经 `tracing` 发出，
 /// 由终端层与运行日志层各输出一次（见 [`runlog::subscriber`]），避免同一故障重复打印。
 struct Round {
@@ -280,6 +553,12 @@ fn log_outcomes(outcomes: &[Outcome], issues: &[discovery::Issue]) {
                     partial = plan.is_partial(),
                     "候选合格（预演）"
                 );
+            }
+            Verdict::Skipped {
+                kind: SkipKind::Overlap,
+                reason,
+            } => {
+                tracing::warn!(path = %path, skip = SkipKind::Overlap.label(), reason = %display::escape_control(reason), "候选跳过");
             }
             Verdict::Skipped { kind, reason } => {
                 tracing::info!(path = %path, skip = kind.label(), reason = %display::escape_control(reason), "候选跳过");
@@ -363,6 +642,11 @@ mod tests {
         verbose: bool,
         with_log: bool,
     ) -> Result<Seen, Box<dyn std::error::Error>> {
+        // 避免多线程并发调用 `with_default` 时触发 tracing 全局调用点兴趣缓存竞争。
+        static OBSERVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _trace_guard = OBSERVE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let logs = tempfile::tempdir()?;
         let runlog = with_log
             .then(|| RunLog::open(logs.path(), 1 << 20, 3, &[]))

@@ -13,6 +13,7 @@ pub struct Subject<'a> {
     pub source: Source,
     pub idle: Duration,
 }
+#[derive(Debug, Clone)]
 pub struct Outcome {
     pub status: Status,
     pub reclaimed_bytes: u64,

@@ -212,15 +212,20 @@ fn explicit_missing_config_does_not_fall_back_to_default() -> TestResult {
 }
 
 #[test]
-fn run_without_dry_run_is_not_wired_and_changes_nothing() -> TestResult {
+fn run_deletes_expired_candidates_and_records_history() -> TestResult {
     let sandbox = Sandbox::new()?;
     sandbox.write_config(&sandbox.default_config_body())?;
     build_expired_projects(&sandbox)?;
-    let before = snapshot(&sandbox.projects())?;
     let output = sandbox.dustoff(&["run"])?;
-    assert_eq!(code(&output), 1);
-    assert!(text(&output).1.contains("尚未接通"));
-    assert_eq!(snapshot(&sandbox.projects())?, before);
+    assert_eq!(code(&output), 0, "{:?}", text(&output));
+    assert!(!sandbox.projects().join("rust-app/target").exists());
+    assert!(!sandbox.projects().join("py-app/__pycache__").exists());
+    let history = sandbox.dustoff(&["history", "--json"])?;
+    assert_eq!(code(&history), 0, "{:?}", text(&history));
+    let json: serde_json::Value = serde_json::from_slice(&history.stdout)?;
+    assert_eq!(json["summary"]["total_records"], 2);
+    assert_eq!(json["summary"]["succeeded"], 2);
+    assert_eq!(json["incomplete"], false);
     Ok(())
 }
 

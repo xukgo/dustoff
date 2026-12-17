@@ -5,6 +5,7 @@ mod config;
 mod discovery;
 mod display;
 mod evaluate;
+mod execute;
 mod history;
 mod license;
 mod lock;
