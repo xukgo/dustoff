@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use crate::config::Snapshot;
 use crate::discovery::{Issue, IssueKind};
+use crate::display::{escape_control, show_path};
 use crate::evaluate::{Outcome, Verdict, fmt_dur};
 
 /// 人类可读的字节数（二进制单位，两位小数）。
@@ -21,21 +22,18 @@ pub fn fmt_bytes(bytes: u64) -> String {
 pub fn render(snap: &Snapshot, outcomes: &[Outcome], issues: &[Issue]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "dustoff 预演（--dry-run）：未删除任何文件，未写入历史");
-    let _ = writeln!(out, "配置: {}", snap.config_path.display());
+    let _ = writeln!(out, "配置: {}", show_path(&snap.config_path));
     let _ = writeln!(out, "扫描根: {} 个", snap.scan_roots.len());
     out.push('\n');
 
     let summary = Summary::of(outcomes, issues);
-    let _ = writeln!(
-        out,
-        "候选 {} 个 | 可清理 {} 个 | 选择性清理 {} 个 | 跳过 {} 个 | 故障 {} 个 | 预计可释放 {}",
-        outcomes.len(),
-        summary.eligible,
-        summary.partial,
-        summary.skipped,
-        summary.failed,
-        fmt_bytes(summary.estimated_bytes),
-    );
+    let _ = writeln!(out, "{}", summary_line(&summary, outcomes.len()));
+    if summary.estimated.is_none() {
+        let _ = writeln!(
+            out,
+            "注意: 预计释放量超出可表示范围，估算不完整，不代表精确释放量。"
+        );
+    }
     if summary.failed > 0 || summary.issue_errors > 0 {
         let _ = writeln!(
             out,
@@ -75,16 +73,22 @@ struct Summary {
     skipped: usize,
     failed: usize,
     issue_errors: usize,
-    estimated_bytes: u64,
+    /// 预计可释放字节总数；`None` 表示跨候选求和溢出，估算不完整，不得展示为精确值。
+    estimated: Option<u64>,
 }
 
 impl Summary {
     fn of(outcomes: &[Outcome], issues: &[Issue]) -> Self {
-        let mut summary = Self::default();
+        let mut summary = Self {
+            estimated: Some(0),
+            ..Self::default()
+        };
         for outcome in outcomes {
             match &outcome.verdict {
                 Verdict::Eligible(plan) => {
-                    summary.estimated_bytes += plan.estimated_bytes;
+                    summary.estimated = summary
+                        .estimated
+                        .and_then(|total| total.checked_add(plan.estimated_bytes));
                     if plan.is_partial() {
                         summary.partial += 1;
                     } else {
@@ -97,6 +101,26 @@ impl Summary {
         }
         summary.issue_errors = issues.iter().filter(|i| i.kind == IssueKind::Error).count();
         summary
+    }
+}
+
+/// 汇总行。预计释放量溢出时以“估算不完整”表示，不展示回绕或饱和后的数值。
+fn summary_line(summary: &Summary, candidates: usize) -> String {
+    format!(
+        "候选 {} 个 | 可清理 {} 个 | 选择性清理 {} 个 | 跳过 {} 个 | 故障 {} 个 | 预计可释放 {}",
+        candidates,
+        summary.eligible,
+        summary.partial,
+        summary.skipped,
+        summary.failed,
+        estimate_text(summary.estimated),
+    )
+}
+
+fn estimate_text(estimated: Option<u64>) -> String {
+    match estimated {
+        Some(bytes) => fmt_bytes(bytes),
+        None => "超出可表示范围（估算不完整）".into(),
     }
 }
 
@@ -129,7 +153,7 @@ fn candidate_table(outcomes: &[Outcome]) -> String {
             threshold,
             candidate.source.label().into(),
             candidate.type_label.clone(),
-            candidate.path.display().to_string(),
+            show_path(&candidate.path).to_string(),
         ]);
     }
     let mut widths = headers.map(display_width);
@@ -168,17 +192,21 @@ fn display_width(text: &str) -> usize {
 fn reason_lines(outcomes: &[Outcome]) -> Vec<String> {
     let mut lines = Vec::new();
     for outcome in outcomes {
-        let path = outcome.candidate.path.display();
+        let path = show_path(&outcome.candidate.path);
         match &outcome.verdict {
             Verdict::Skipped { kind, reason } => {
-                lines.push(format!("跳过  {path}  [{}] {reason}", kind.label()));
+                lines.push(format!(
+                    "跳过  {path}  [{}] {}",
+                    kind.label(),
+                    escape_control(reason)
+                ));
             }
             Verdict::Failed { reason } => {
-                lines.push(format!("故障  {path}  {reason}"));
+                lines.push(format!("故障  {path}  {}", escape_control(reason)));
             }
             Verdict::Eligible(plan) => {
                 for (kept, why) in &plan.preserved {
-                    lines.push(format!("保留  {}  [{why}] 位于 {path} 内", kept.display()));
+                    lines.push(format!("保留  {}  [{why}] 位于 {path} 内", show_path(kept)));
                 }
             }
         }
@@ -195,7 +223,11 @@ fn issue_lines(issues: &[Issue]) -> Vec<String> {
                 IssueKind::Unlicensed => "未许可",
                 IssueKind::Error => "故障",
             };
-            format!("[{tag}] {}  {}", issue.path.display(), issue.reason)
+            format!(
+                "[{tag}] {}  {}",
+                show_path(&issue.path),
+                escape_control(&issue.reason)
+            )
         })
         .collect()
 }
@@ -209,5 +241,47 @@ mod tests {
         assert_eq!(fmt_bytes(512), "512 B");
         assert_eq!(fmt_bytes(2048), "2.00 KiB");
         assert_eq!(fmt_bytes(3 << 30), "3.00 GiB");
+    }
+
+    fn eligible(estimated_bytes: u64) -> crate::evaluate::Outcome {
+        use crate::discovery::{Candidate, Source};
+        use crate::evaluate::{Outcome, Plan, Verdict};
+        use std::path::PathBuf;
+        use std::time::Duration;
+        Outcome {
+            candidate: Candidate {
+                project_root: PathBuf::from("/p"),
+                path: PathBuf::from("/p/target"),
+                source: Source::Builtin,
+                owners: vec!["cargo"],
+                type_label: "Cargo".into(),
+                rule_idle: None,
+                project_id: crate::platform::FileIdentity { dev: 1, ino: 1 },
+                path_id: crate::platform::FileIdentity { dev: 1, ino: 2 },
+            },
+            verdict: Verdict::Eligible(Plan {
+                idle: Duration::from_secs(1),
+                threshold: Duration::from_secs(1),
+                estimated_bytes,
+                preserved: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn cross_candidate_total_near_u64_max_is_reported_as_incomplete() {
+        let outcomes = [eligible(u64::MAX - 1), eligible(1), eligible(1)];
+        let summary = Summary::of(&outcomes, &[]);
+        assert_eq!(summary.estimated, None, "溢出后不得回绕或饱和为精确数值");
+        let text = summary_line(&summary, outcomes.len());
+        assert!(text.contains("估算不完整"), "{text}");
+        assert!(!text.contains(&fmt_bytes(u64::MAX)), "{text}");
+    }
+
+    #[test]
+    fn cross_candidate_total_at_u64_max_is_still_exact() {
+        let outcomes = [eligible(u64::MAX - 1), eligible(1)];
+        let summary = Summary::of(&outcomes, &[]);
+        assert_eq!(summary.estimated, Some(u64::MAX), "恰好可表示时仍为精确值");
     }
 }

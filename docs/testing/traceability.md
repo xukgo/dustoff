@@ -6,14 +6,14 @@
 
 ## 实测快照
 
-本节只替换为当前值。以下结果来自 P0–P3 实施工作区，基线提交为 `c81a6c6`，工作区含未提交改动，未执行提交或推送。
+本节只替换为当前值。以下结果来自第七轮收尾后的 P0–P3 最终定点验收（PASS WITH NOTES）。
 
 ### 实测基线
 
 | 项目 | 当前值 |
 | --- | --- |
-| 基线提交 | `c81a6c6`（工作区未提交） |
-| 实施范围 | P0–P3，`run --dry-run` 完整流程 |
+| 基线提交 | `2ac0251`（P0–P3 实现）；设计基线 `c81a6c6` |
+| 实施范围 | P0–P3，`run --dry-run` 完整流程；第一轮专项修复（R01–R10）及后续复审修复与简化 |
 | 执行环境 | Ubuntu 24.04 系统，内核 5.15.0-198-generic，x86_64，远程 devspace 工作区 |
 | 日常稳定版 | `rustc 1.94.0`（stable） |
 | 最低支持版 | `rustc 1.90.0`（MSRV，`rust-version = "1.90.0"`） |
@@ -24,15 +24,18 @@
 
 | 检查命令 | 平台与工具链 | 结果 |
 | --- | --- | --- |
-| `cargo fmt --all --check` | Linux，stable | 通过 |
-| `cargo clippy --locked --all-targets -- -D warnings` | Linux，stable | 通过 |
-| `cargo clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings` | 交叉 Windows | 通过（仅静态检查） |
-| `cargo test --locked` | Linux，stable | 通过：单元 37，集成 24，共 61 |
-| `cargo +1.90.0 test --locked` | Linux，MSRV | 通过：单元 37，集成 24，共 61 |
-| `cargo build --release --locked` | Linux，stable | 通过 |
-| `cargo check --locked --all-targets --target x86_64-pc-windows-gnu` | 交叉 Windows | 通过 |
-| `cargo tree --locked` | Linux | 105 行；依赖图中无 tokio |
-| `node <handbook>/scripts/check-docs.mjs . --strict-warnings` | 文档 | 0 错误；1 告警（`docs/frd.md` 末尾空行，原始 FRD 受保护，不修改）；1 非阻断建议（`docs/design/verification.md` 超软预算） |
+| `cargo fmt --all --check` | Linux，stable 1.94.0 | 通过 |
+| `cargo +1.94.0 clippy --locked --all-targets -- -D warnings` | Linux，stable 1.94.0 | 通过 |
+| `cargo +1.94.0 clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings` | 交叉 Windows，stable 1.94.0 | 通过（仅静态检查） |
+| `cargo +1.94.0 test --locked` | Linux，stable 1.94.0 | 通过：单元 153，CLI 集成 29，回归 29，第二轮及后续修复 25，访问轨迹 6，绑定挂载 26，归属清单 51，验证缺口 4，共 323 通过、0 忽略（相对第五轮的 318 项净增 5：新增 5，删除 0；既有用例的期望均未改变，`mounts` 的别名辅助只改用 `confirm_mount` 做同一项比较）；`windows_reparse` 在 Linux 上为空（仅 Windows 编译） |
+| `cargo +1.90.0 test --locked` | Linux，MSRV 1.90.0 | 通过：323（同上分布，0 忽略） |
+| `cargo +1.90.0 build --locked` | Linux，MSRV 1.90.0 | 通过 |
+| `cargo +1.94.0 build --release --locked` | Linux，stable 1.94.0 | 通过 |
+| `cargo +1.94.0 check --locked --all-targets --target x86_64-pc-windows-gnu` | 交叉 Windows，stable 1.94.0 | 通过（仅编译检查） |
+| `cargo +1.94.0 test --locked --no-run --target x86_64-pc-windows-gnu` | 交叉 Windows | 未通过链接：缺 `x86_64-w64-mingw32-dlltool`，未运行 Windows 测试 |
+| `cargo +1.94.0 tree --locked` | Linux | 依赖图中无 tokio |
+| `git diff --check` 与新增未跟踪文件空白检查 | 仓库 | 通过 |
+| `check-docs.mjs . --strict-warnings --check-code-refs` | 文档 | 0 错误；1 告警为 `docs/frd.md` 末尾空行（原始 FRD，受保护）；1 建议为 `docs/design/verification.md` 超软预算 |
 
 ## 要求到测试入口映射
 
@@ -48,7 +51,7 @@
 | 单次运行退出码（0、1、2 的判定） | [单次运行退出码](../design/api-contract.md#单次运行退出码) | `tests/cli_dry_run.rs` 中配置无效、根不存在、审计路径、权限拒绝用例 | I | 已覆盖（Linux） |
 | 单实例锁与日志目录锁的竞争（跨进程） | [日志目录互斥](../design/architecture.md#日志目录互斥) | `tests/cli_dry_run.rs` 中持锁进程用例（`flock(1)` 同步就绪） | I | 已覆盖（Linux） |
 | 锁访问被拒与锁路径为链接 | [轮次锁竞争告警](../design/observability.md#轮次锁竞争告警) | `src/lock.rs` 单元；`tests/cli_dry_run.rs` 权限拒绝用例 | U、I | 已覆盖（Linux） |
-| 运行日志写入、截断与保留数量 | [运行文件写入与硬链接](../design/observability.md#运行文件写入与硬链接) | `src/runlog.rs` 单元 | U | 部分覆盖，见缺口 |
+| 运行日志写入、截断、保留与轮转安全 | [运行文件写入与硬链接](../design/observability.md#运行文件写入与硬链接) | `src/runlog.rs` 单元；`tests/review_regressions.rs` 轮转与身份用例；`tests/cli_dry_run.rs` 打开失败降级用例 | U、I | 已覆盖（Linux）；刷新失败与清退删除失败未注入 |
 | 内置许可矩阵与类型映射 | [内置产物许可矩阵](../design/discovery.md#内置产物许可矩阵) | `src/license.rs`、`src/project.rs` 单元（23 类逐类映射） | U | 已覆盖；上游跨项目实测待补 |
 | 产物身份证据（Cargo、Node、CMake） | [产物身份证据](../design/discovery.md#产物身份证据) | `src/license.rs` 单元；未许可用例 | U、I | 已覆盖 |
 | 自定义规则语法与首条命中 | [自定义规则授权](../design/discovery.md#自定义规则授权) | `src/rules.rs` 单元；`tests/cli_dry_run.rs` 规则用例 | U、I | 已覆盖 |
@@ -58,12 +61,105 @@
 | 深层修改时间与候选级活跃度 | [活跃度与预演估算](../design/cleanup-safety.md#活跃度与预演估算) | `tests/cli_dry_run.rs` 深层新文件用例 | I | 已覆盖 |
 | 阈值继承顺序（自定义、类型覆盖、全局） | [候选合并与阈值继承](../design/discovery.md#候选合并与阈值继承) | `src/evaluate.rs` 单元 | U | 已覆盖 |
 | 符号链接与候选为链接不被跟随 | [需求边界](../design/requirements.md#产品范围与非目标) | `tests/cli_dry_run.rs` 符号链接用例（Linux） | I、R 待补 | 已覆盖（Linux） |
-| 活跃构建锁探测 | [活跃构建锁](../design/cleanup-safety.md#活跃构建锁) | `tests/cli_dry_run.rs` 跨进程 `.cargo-lock` 用例 | I | 已覆盖（Linux）；真实 Cargo 待补 |
+| 活跃构建锁探测 | [活跃构建锁](../design/cleanup-safety.md#活跃构建锁) | `tests/cli_dry_run.rs` 跨进程 `.cargo-lock` 用例与真实 `cargo build` 持锁用例 | I | 已覆盖（Linux）；Windows 原生待补 |
 | 硬链接最后链接计量 | [硬链接与释放量](../design/cleanup-safety.md#硬链接与释放量) | `src/evaluate.rs` 单元；`tests/cli_dry_run.rs` 硬链接用例 | U、I | 已覆盖（Linux） |
 | 选择性保留与运行文件保护 | [运行文件与清理范围重叠](../design/cleanup-safety.md#运行文件与清理范围重叠) | `tests/cli_dry_run.rs` 运行文件用例 | I | 已覆盖（Linux） |
 | 审计路径可表示性 | [审计路径可表示性](../design/cleanup-safety.md#审计路径可表示性) | `tests/cli_dry_run.rs` 非 UTF-8 路径用例 | I | 已覆盖（Linux） |
 | 预演不修改产物树，不创建历史 | [需求边界](../design/requirements.md#产品范围与非目标) | `tests/cli_dry_run.rs` 前后快照比较用例 | I | 已覆盖（Linux） |
+| 上游标记与后缀规则（kondo-lib 0.9.0） | [项目发现与上游复用](../design/discovery.md#项目发现与上游复用) | `src/project.rs` 精确标记与后缀单元（与上游 `FILE_*` 常量逐项核对） | U | 已覆盖；上游运行时实测待补 |
+| Node 额外路径（React Native、Angular）不因上游建议而授权 | [内置产物许可矩阵](../design/discovery.md#内置产物许可矩阵) | `tests/verification_gaps.rs` | I | 已覆盖（Linux） |
+| 硬链接跨候选计量（真实临时文件） | [硬链接与释放量](../design/cleanup-safety.md#硬链接与释放量) | `tests/verification_gaps.rs` 共享硬链接用例 | I | 已覆盖（Linux） |
+| 发现阶段跨挂载剪枝 | [发现阶段的挂载边界](../design/discovery.md#发现阶段的挂载边界) | `tests/verification_gaps.rs`（`unshare -Urm` 与普通目录对照） | I | 已覆盖（Linux） |
 | 未接通命令不误报成功 | [命令分流](../design/api-contract.md#命令分流与生命周期) | `tests/cli_dry_run.rs` 真实 run、daemon、history、init 用例 | I | 已覆盖 |
+| 默认配置位置与相对 `XDG_CONFIG_HOME` 拒绝 | [配置路径与初始化](../design/api-contract.md#配置路径与初始化) | `tests/cli_dry_run.rs` 默认位置与相对路径用例（沙箱 HOME） | I | 已覆盖（Linux） |
+| 扫描根别名与不可核验主目录 | [扫描根准入](../design/api-contract.md#扫描根准入) | `tests/review_regressions.rs` 主目录别名用例；`tests/cli_dry_run.rs` 不可核验主目录用例 | I | 已覆盖（Linux） |
+| 运行日志归属清单、启动恢复与清退 | [运行日志归属与轮转](../design/observability.md#运行日志归属与轮转) | `tests/run_log_ownership.rs`（30 个）；`src/manifest.rs`、`src/runlog.rs` 单元 | I、U | 已覆盖（Linux）；Windows 原生待补 |
+| 保留数量与清退批量（含中途失败） | [保留数量](../design/observability.md#保留数量) | `src/runlog.rs` 清退单元 4 个（注入删除失败的 seam）；`tests/run_log_ownership.rs` 大幅下调与中间替换用例 | U、I | 已覆盖（Linux）；fsync 与真实删除失败未注入 |
+| 清单读取的资源约束与结构约束 | [清单格式](../design/observability.md#运行日志归属与轮转) | `tests/run_log_ownership.rs` 超大非 JSON、20000 条登记、深层嵌套用例 | I | 已覆盖（Linux） |
+| 历史路径与轮转日志重名 | [运行文件写入与硬链接](../design/observability.md#运行文件写入与硬链接) | `tests/review_regressions.rs` 场景 15 用例 | I | 已覆盖（Linux） |
+
+## 对照场景与修复回归
+
+> 每个场景的输入与观察断言在所列正式测试中实现（沙箱内运行，不触碰真实用户目录）。“修复前”为修复台账记录的基线源码实际结果；“未单独运行”表示修复前未用该用例验证。
+
+### 对照场景 01–20 映射
+
+| 编号 | 场景 | 正式测试 | 修复前 | 当前 |
+| --- | --- | --- | --- | --- |
+| 01 | 正常过期 Cargo 产物 | `cli_dry_run::dry_run_lists_expired_candidates_and_changes_nothing` | 通过（基线） | 通过 |
+| 02 | 硬链接另一名称位于候选外 | `review_regressions::s02_hard_link_outside_candidate_contributes_zero_bytes` | 通过（正向） | 通过 |
+| 03 | 两个硬链接均位于候选内 | `cli_dry_run::hard_link_inside_candidate_is_counted_once` | 通过（基线） | 通过 |
+| 04 | 候选内部深层 .noclean | `review_regressions::s04_deep_noclean_marker_protects_whole_candidate` | 通过（正向） | 通过 |
+| 05 | 自定义标记启用后默认 .noclean 仍有效 | `review_regressions::r03_default_noclean_still_protects_when_custom_marker_is_set` | 失败 | 通过 |
+| 06 | 自定义规则直接命中 .git | `review_regressions::r02_vcs_metadata_directories_are_never_candidates` | 失败 | 通过 |
+| 07 | 排除子树内存在被占用的构建锁 | `review_regressions::s07_busy_lock_inside_excluded_subtree_is_not_probed` | 通过（正向） | 通过 |
+| 08 | 不规范 Cargo 输出布局 | `review_regressions::s08_non_standard_cargo_layout_is_not_licensed` | 通过（正向） | 通过 |
+| 09 | Cargo 交叉编译目标布局 | `review_regressions::s09_cross_target_layout_is_licensed` | 通过（正向） | 通过 |
+| 10 | Cargo 与 Maven 共用 target | `review_regressions::s10_cargo_and_maven_sharing_target_keep_closed_license` | 通过（正向） | 通过 |
+| 11 | Cargo 取证目录为符号链接 | `review_regressions::r04_cargo_evidence_through_symlinked_profile_is_refused` | 失败 | 通过 |
+| 12 | 构建锁本身为符号链接 | `review_regressions::r05_build_lock_symlink_is_a_local_failure_not_a_free_lock` | 失败 | 通过 |
+| 13 | 候选目录同时为另一个扫描根 | `review_regressions::r06a_scan_root_that_is_also_a_candidate_is_protected_in_both_orders` | 失败 | 通过 |
+| 14 | 扫描根通过祖先链接绕过排除 | `review_regressions::r06b_excluded_project_reached_through_ancestor_alias_stays_excluded` | 失败 | 通过 |
+| 15 | 历史文件与轮转日志直接重名 | `review_regressions::r01_history_named_like_rotated_log_is_refused_and_untouched` | 新增，修复前未运行 | 通过 |
+| 16 | 配置文件与轮转日志重名 | `review_regressions::r01_config_named_like_rotated_log_is_never_renamed` | 失败 | 通过 |
+| 17 | 轮转位置存在用户无关文件 | `review_regressions::r01_unrelated_file_named_dustoff_log_1_is_kept` | 失败 | 通过 |
+| 18 | 超出保留编号的无关日志文件 | `review_regressions::r01_out_of_retention_user_file_is_never_deleted` | 失败 | 通过 |
+| 19 | 轮转目标具有多个硬链接 | `review_regressions::r01_rotation_target_with_second_hard_link_keeps_both_names` | 通过（正向） | 通过 |
+| 20 | 历史文件通过路径别名与轮转日志重叠 | `review_regressions::r01_history_alias_to_rotated_log_is_never_modified` | 失败 | 通过 |
+
+### 修复条目与回归测试
+
+本轮有三处旧期望随设计返工而改变：两个旧 R01 回归用例的退出码由 0 改为 1（运行文件用途冲突在副作用前拒绝，文件字节断言不变）；`r06b_home_reached_through_alias_is_refused` 由退出码 1 与“主目录”消息改为退出码 2 与“符号链接”原因（准入不再为核验等价性而跟随链接，经别名到达的根由发现阶段隔离，主目录不被扫描）；`l03_refused_alias_root_does_not_block_an_independent_control_root` 被 `l03_unverifiable_alias_root_stops_every_candidate_conservatively` 取代（位置无法核实的根使全部候选停止，不存在的根仍不影响其他根）。
+
+| 修复编号 | 回归测试与单元测试 | 修复前 | 当前 |
+| --- | --- | --- | --- |
+| R01 轮转误删、覆盖或改写运行文件 | `review_regressions` 的 `r01_*` 七个用例（场景 15–20）；`tests/run_log_ownership.rs` 30 个归属清单用例；`src/manifest.rs`、`src/runlog.rs` 单元 | 失败 4，正向通过 2，新增 1 | 通过（方案 B，ADR-SAFE-048） |
+| R02 `.git`、`.hg`、`.svn` 成为候选 | `r02_vcs_metadata_directories_are_never_candidates` | 失败 | 通过 |
+| R03 自定义标记替换默认 `.noclean` | `r03_*` 三个用例 | 失败 1，通过 2 | 通过 |
+| R04 Cargo 取证经符号链接或受保护路径 | `r04_*` 两个用例；`src/license.rs` 不安全证据单元 | 失败 1，通过 1 | 通过 |
+| R05 构建锁为目录或符号链接；锁检查晚于保护 | `r05_*` 两个用例；`src/lock.rs` 链接拒绝单元；真实 cargo 持锁用例 | 失败 2 | 通过 |
+| R06a 扫描根同时为候选 | `r06a_*` | 失败 | 通过 |
+| R06b 祖先链接绕过排除；主目录别名 | `r06b_*` 三个用例 | 失败 2，通过 1 | 通过 |
+| R06c 自定义挂载点候选（`unshare -Urm` 绑定挂载） | `r06c_*` 两个用例；嵌套根正向 | 失败 1，通过 1 | 通过 |
+| R07 Windows 身份、链接数与重解析点不可用 | 平台层交叉编译检查与 clippy；Windows 原生用例未执行 | 不适用（非 Linux 不可用） | 交叉检查通过，原生未测 |
+| R08 日志上限溢出导致崩溃 | `r08_log_size_overflow_is_a_config_error_not_a_panic` | 失败（panic） | 通过 |
+| R09 硬链接长度不一致与字节和溢出 | `src/evaluate.rs` 的 `length_change_across_candidates_is_rejected`、`byte_sum_overflow_is_rejected_instead_of_wrapping` | 未单独运行 | 通过 |
+| R10 控制字符伪造报告行；错误被吞没 | `r10_control_characters_in_paths_cannot_forge_report_rows`；`control_characters_are_escaped_visibly`；`unverifiable_home_identity_refuses_scan_root_admission` | 失败（r10）；E2E 未单独运行 | 通过 |
+| L-02 运行文件别名、缺失路径与未来轮转编号冲突 | `review_round2` 的 `l02_*` 六个用例；`review_regressions` 的两个 `r01_*` 用例由退出码 0 改为 1（冲突拒绝），文件断言不变 | 失败 7（`l02_*` 5、`r01_*` 2），对照通过 1 | 通过 |
+| L-03 扫描根祖先别名绕过排除、标记与独立根保护（复审返工：由外向内、不先读根元数据、准入不跟随链接、位置无法核实则保守停止候选） | `review_round2` 的 `l03_*` 十一个用例，含三个权限屏障用例（链接祖先、被排除祖先、外层标记，两种根顺序）；`r06b_home_reached_through_alias_is_refused` 期望由退出码 1 改为 2（见下） | 屏障用例对“先读根元数据”的变异全部失败；首轮 4 失败 | 通过 |
+| L-04 Cargo 取证先读取排除子树内部；有效证据与异常并存的语义 | `review_round2` 的 `l04_*` 四个用例；`license.rs` 七个单元（受保护分支、名称前后两种顺序下与有效证据并存、链接与权限错误不被掩盖、守卫故障、基目录受保护） | 首轮失败 2；“任一有效证据优先”被推翻 | 通过：全部输出目录都核验，不提前返回 |
+| L-08 历史文件末端链接指向已登记轮转日志，清退删除其目标 | `run_log_ownership` 的 `l08_*` 四个；`runlog` 单元 `registered_objects_sharing_*`；`config` 单元 `config_leaf_link_*`、`windows_names_*` | 独立脚本 leaf：退出 0，`.1` 被删，历史链接悬空；`l08_*` 三个失败 | 通过：退出 1，对象与链接不变；持锁层与锁前层各有独立变异验证 |
+| L-09 A/B 绑定挂载下独立扫描根的候选与内部目录 | `bind_mount_roots` 六个（含四个对照） | 独立脚本 same/nested：候选 1，6 B；两个用例失败 | 通过：same 候选 0；nested 选择性清理，0 B |
+| L-09 C 绑定挂载来源位于受保护祖先之下（A′：mountinfo 辅助别名保护） | `bind_mount_roots` 新增 8 个；`mounts` 单元 12 个（合成输入）；`discovery` 单元 6 个（进程内合成快照 + 真实临时目录） | 独立脚本 marked、excluded_parent：候选 1，6 B；对应用例在禁用别名保护后失败（6 个集成用例 + 4 个单元） | 通过：marked、excluded_parent 候选 0；其余五个场景不变。mountinfo 不可读的端到端用例未执行 |
+| L-10 运行中失去归属头仍追加 | `runlog` 单元 `append_stops_*`、`append_verification_*` | 独立脚本 live：文件增长至 106699 字节，退出 0 无告警；单元失败 | 通过：保持 9 字节，粘性故障，告警 |
+| L-11 准入先探测内层再查外层标记 | `access_trace` 六个（`strace` 系统调用轨迹） | 轨迹先访问 proj、target、debug、deps；两个用例失败 | 通过：只查询外层标记；准入与发现共用入口核验 |
+| L-12 pending 恢复先移除活动名后核验封存属性 | `run_log_ownership` 的 `l12_*` 四个 | 独立脚本 pending：活动名被移除；三个用例失败 | 通过：不移除、不提交，保留现场 |
+| L-13 运行期间清单被替换，下一次轮转覆盖新文件 | `run_log_ownership` 的 `l13_*` 三个（端到端）；`manifest` 单元 11 个；`runlog` 单元 6 个（含轮转后新对象的追加前核验） | 独立脚本 live：退出 0，stderr 空，`.1` 已生成，新文件被 409 字节清单替换（两次复现一致；基线重现 `.1` 存在、清单 408 字节） | 通过：他人的文件 9 字节原样保留，无 `.1`，stderr 告警；对照场景正常轮转 |
+| L-14 仅改变扫描起点，受保护目录重新成为可清理候选 | `bind_mount_roots` 新增 8 个（含轨迹）；`shield` 单元 7 个；`mounts` 单元 `related_*` 4 个 | 独立脚本 exclude、marked、marked-reverse、deep、subdir：候选 1，6 B；direct 0，control 6 B | 通过：前五者候选 0，0 B；direct 0；control 6 B |
+| L-15 全局挂载快照失效被报告为局部失败 | `runner` 单元 7 个（经 `scan_round` 的真实编排、发现、评估与报告渲染，合成快照） | 退出码 2，报告“未发现候选” | 通过：退出码 1，标准输出为空，“本轮未执行扫描”；单根不一致 2；策略剪枝 0；整体优先 |
+| L-16 截断到文件系统类型的挂载记录仍通过解析 | `mounts` 单元 `truncated_and_incomplete_records_*`（12 种）、`complete_records_with_*`、真实快照用例 | 断言 `parse(b"1 0 8:1 / / rw - ext4").is_err()` 失败 | 通过
+| L-17 同一对象经多个入口获得不同类别的保护时，结果取决于入口目录名 | `bind_mount_roots` 新增 4 个（脚本六场景×两种根顺序、兄弟并存、不同深度重叠、访问轨迹）；`shield` 单元新增 6 个（合并性质、顺序无关、显式排除与派生证据、嵌套、提前停止的入口核验） | 独立脚本：exclude-first 与 exclude-first-reversed 选择性清理 6 B（错误），marker-first 系两项整候选跳过；4 个集成用例失败 | 通过：六场景均与预期一致（marker 与四个混合场景跳过、0 B；exclude 选择性清理 6 B），不随入口名称、挂载顺序、根顺序变化 |
+| L-18 挂载快照整体故障在标准错误中重复输出 | `runner` 单元 `an_unreadable_snapshot_*`、`an_unparseable_snapshot_*`、`healthy_scans_*`（真实订阅者构造函数，终端写入端替换为内存缓冲）；`scan_round` 上的 lint 禁止直接打印；隔离副本注入合成故障的真实进程验证 | 终端两条相同的错误（独立审查验证） | 通过：终端恰好一条（默认与 `--verbose`、日志可用与不可用均如此），日志恰好一条，标准输出为空，退出码 1 |
+| A-01 配置快照混入运行期保护状态，发现与评估依赖隐式准备顺序，保护模块与发现模块双向引用 | `shield` 单元 `two_rounds_*`、`without_a_mount_snapshot_*`、`an_unreadable_exclusion_boundary_*`；既有全部 304 项作为行为保持证据 | 评估调用发现的保护判断；`Snapshot` 有三个需分步赋值的字段 | 通过：`Snapshot` 不可变；只能经 `Admitted::admit` 与 `Admitted::prepare` 得到 `Guard`；发现与评估共用同一 `Guard`；挂载关系每根只推导一次 |
+| L-19 非 Linux 的挂载快照占位值（0）被公共发现逻辑当作真实观察，Windows 普通扫描根被判为挂载信息不一致 | `discovery` 单元 2 个（Linux 无别名挂载 ID 不一致；无快照平台的普通根，经发现与评估）；`mounts` 单元 2 个（Linux 快照总带挂载 ID；不适用与 `Some(0)` 区分）；`runner` 单元 1 个（Linux 无别名不一致，退出码 2，另一根保留）；Windows 原生条件用例 `an_ordinary_scan_root_is_entered_*` 与 `mounts` 非 Linux 单元 2 个（仅静态检查，未原生运行） | 独立副本（切换非 Linux 的 `MountView`，保留真实非零观察）：普通版退出 0、候选 1、6 B；对照版退出 2、候选 0、0 B，“快照 0，实际 15852” | 通过：隔离副本同一对照版，退出 0、候选 1、6 B；四个变异（占位值参与比较、核验永不失败、Linux 快照不带 ID、无别名时跳过核验）均被测试捕获 |
+| 第七轮收尾 S-01：`mounts::related` 删除不可命中的结果去重（挂载 ID 在解析时已唯一，每个挂载每轮至多一条关系） | 既有用例不变：`mounts` 单元 `complete_records_with_any_number_*`（同一来源的五个挂载，不同 ID 的相同覆盖范围各自保留）、`related_lists_multiple_entries_*`、`nested_binds_and_*`、重复 ID 解析拒绝；`bind_mount_roots` 多入口与两种挂载顺序；`shield` 合并顺序无关用例 | 等价简化，行为不变 | 通过：全部既有用例，期望不变 |
+| 第七轮收尾 S-02：`discovery::alias_protection` 直接迭代别名（`peekable`），去掉临时集合；`confirm_mount` 仍在空判断之前 | 既有用例不变：`a_linux_root_without_aliases_*`、`a_platform_without_a_mount_snapshot_*`、`an_alias_that_*`、`a_protected_alias_*`、`bind_mount_roots` 多入口故障 | 等价简化，行为不变 | 通过：全部既有用例，期望不变 |
+| 第七轮收尾 L-20：Windows 回归测试的注释高估断言范围；树快照不含文件内容 | `windows_reparse` 的 `an_ordinary_scan_root_*` 注释改为实际范围，树快照增加目录项集合与普通文件字节（不跟随链接）；`mounts` 非 Linux 单元注释同步；不断言卷序列号非零 | 注释称原生单测已断言非零卷序列号，实际并无此断言；快照只含名称、长度、时间、只读位 | 通过：交叉静态检查与 clippy；仍未原生运行 |
+| 排除身份读取失败被当作排除（同根因） | `review_round2` 的 `exclusion_identity_read_failure_*` | 退出 0，“故障 0 个”，被报告为正常剪枝 | 通过：局部故障，退出 2 |
+| L-01 活动日志身份复用接管同名用户文件 | `review_round2::l01_reused_identity_of_a_user_active_file_is_not_adopted`（合法版本 2 清单，身份相同、无归属头）；`run_log_ownership` 的 10 个 `l01_*`（生命周期、令牌不同、头损坏八类、替换、身份不符、硬链接、pending、封存清退、版本 1 保留、创建中断四类）；`src/ownership.rs`、`src/manifest.rs`、`src/runlog.rs` 单元（随机源失败、大小含归属头） | 失败（复现用例追加进用户文件）；令牌用例随格式新增，对三处令牌比较做了删除变异，各有用例失败 | 通过（方案 A，ADR-SAFE-048 修订） |
+
+### P0–P3 验证缺口补测
+
+| 补测项 | 用例 | 结果 |
+| --- | --- | --- |
+| 默认配置路径 | `default_config_location_is_used_when_dash_c_is_absent`；`relative_xdg_config_home_is_rejected_without_fallback` | 已覆盖（Linux） |
+| 真实 Cargo 持锁互操作 | `real_cargo_build_holding_its_lock_is_reported_busy` | 已覆盖（Linux） |
+| 日志打开失败与清单故障 | `dry_run_continues_when_active_log_cannot_be_opened`；`tests/run_log_ownership.rs`（清单写入占用、活动路径变目录） | 已覆盖；刷新失败与清退删除失败未注入 |
+| 绑定挂载与候选边界 | `r06c_custom_mount_point_candidate_is_a_mount_boundary`、`tests/verification_gaps.rs`（`unshare -Urm`，普通目录对照） | 候选级与发现阶段跨挂载剪枝已覆盖；跨设备身份拒绝未单独实测 |
+| kondo-lib 23 类映射与许可矩阵 | `project.rs` 精确标记与后缀单元（与上游源码逐项一致）；`license.rs` 矩阵单元 | 静态映射已覆盖；上游运行时逐类实测未做 |
+| Node 两种映射分支 | `tests/verification_gaps.rs`（React Native 额外路径与 Angular 缓存）；`license.rs` 证据单元；`s08`–`s10` | 两个分支已覆盖；额外文件访问与上游版本变化未单独核实 |
+| Windows 原生 | 无 | 未执行，见缺口清单 |
+
 
 ## 覆盖缺口
 
@@ -73,11 +169,23 @@
 
 | 缺口 | 原因 | 影响与处理 |
 | --- | --- | --- |
-| Windows 原生行为：文件身份、重解析点与 Junction、只读属性、长路径、共享冲突、原生进程锁 | 当前无 Windows 原生运行环境；Windows 文件身份能力未实现 | 预演在 Windows 对所有候选按“身份无法核验”跳过，不会误判可删；端到端测试限定 Linux 编译运行。需原生 Windows 环境后补测 |
-| 挂载边界实测：挂载 ID 不同的子目录、绑定挂载 | 沙箱无挂载权限，无法创建挂载 | 代码路径已实现但未实测。需具备挂载权限的 Linux 环境补测 |
-| 真实 Cargo 持锁语义 | 当前以 `flock(1)` 模拟同类锁语义，未运行真实 `cargo` 构建 | 待补真实 Cargo 验证 |
-| 运行日志故障注入：写入失败、轮转中断、重新打开失败、诊断输出 | 故障注入尚未建立，仅有逻辑路径与单元测试 | 属于 P1 准出条件，当前未满足，不得视为通过 |
-| 发现适配逐类实测：上游映射变化、证据失效、跨项目冲突 | 仅有静态映射与证据的单元测试 | 属于 P2 准出条件，待补 |
+| Windows 原生行为：只读观察（身份、链接数、重解析点）、只读重试、长路径、共享冲突、原生进程锁 | 观察能力已接入并通过交叉编译检查与 clippy；原生运行与测试未执行。本机缺 mingw-w64 链接器与 wine，测试二进制无法链接运行 | 不标记通过。需原生 Windows，或具备 mingw-w64 与 wine 的环境补跑 `cargo test --locked` |
+| 挂载边界：发现阶段跨挂载剪枝 | 候选级绑定挂载已用 `unshare -Urm` 实测（r06c）；发现阶段跨挂载剪枝未单独实测 | 补跨挂载剪枝用例 |
+| 别名保护的平台覆盖（L-09 C、L-14）：只覆盖本进程挂载命名空间可见的挂载；“mountinfo 不可读”只用进程内合成快照验证（`runner` 单元经真实编排与报告渲染，不是真实 procfs 故障），真实命名空间中覆盖 `/proc/self/mountinfo` 的端到端用例未执行；btrfs 子卷与独立设备只有合成 mountinfo 单元；被遮蔽的来源没有可证明的保护（能力边界，有用例固定）；Windows 无对应机制 | 在本环境把合成文件绑定到 `/proc/self/mountinfo` 的操作被自动权限审查拒绝，未重试；未找到别名不代表不存在别名 | 不标记为平台已验证。需维护者在可控环境补跑真实不可读场景 |
+| “受保护对象内部有会导致访问失败的对象”（L-14） | `unshare -Urm` 的命名空间 root 对映射到自己的文件拥有 CAP_DAC_OVERRIDE，权限屏障（mode 000）在该环境内无效，无法用权限错误证明“未进入” | 改以 `strace` 访问轨迹证明受保护对象内没有任何访问（陷阱目录）；未做权限屏障版本 |
+| Windows 普通扫描根的原生验证（L-19）：Linux 上用“无快照”关系走同一条公共发现与评估路径，并在隔离副本中把 `MountView` 切换为非 Linux 实现对照；这既不是 Windows 原生行为，也不覆盖 Windows 的卷序列号、Junction 与重解析点 | 无原生 Windows 环境；交叉编译只验证类型 | 不标记通过；`windows_reparse` 的新增用例与 `mounts` 的非 Linux 单元仅通过目标静态检查，须在原生 Windows 运行；这些用例不断言卷序列号的取值（非零不是产品条件），原生验收时须另外核对普通根、Junction、卷与日志行为 |
+| 非 Linux 平台“能力不可用按成功处理”的既有位置（专项核查登记）：目录同步在非 Unix 为空实现；非 Linux 的 `MountView::load` 成功且不提供别名保护 | 前者是已记录的 Windows 残留（见清单对象连续性行）；后者由 L-19 的 `None` 类型表达，Windows 的保护由对象身份与重解析点检查承担 | 已知残留，Windows 原生运行前不得记为通过 |
+| L-18 的终端输出验证：生产路径的终端层经 `runlog::subscriber` 在进程内验证；真实进程的验证在隔离的临时源码副本中注入合成挂载快照故障完成（默认、`--verbose`、日志不可用三种），不是仓库内的常驻用例，也不是真实 procfs 故障 | 常驻用例无法在不覆盖 `/proc/self/mountinfo`（此前被拒绝，不重试）的前提下对真实二进制注入该故障 | 以 `scan_round` 上禁止直接打印的 lint 防止回归；真实 procfs 故障未验证 |
+| 清单对象连续性（L-13）的残留：最后一次核验与重命名之间的极短窗口；同长度同修改时间的原地改写；Windows 的硬链接发布与重命名替换语义、`BCryptGenRandom`、目录同步均未原生验证 | 前两者需要同权限进程主动竞争或伪造时间戳，超出可信本地文件系统边界；后者本机缺 Windows 原生环境 | 已知残留，写入 ADR-SAFE-051；Windows 原生运行前不得记为通过 |
+| 访问轨迹测试依赖 `strace` 与允许跟踪子进程的环境；权限屏障测试须非 root | 缺 `strace` 时用例失败而不是跳过 | 环境前提，写入工程文档 |
+| 运行日志故障注入：写入失败、轮转中断、重新打开失败 | 日志打开失败时预演降级已 E2E 实测；其余故障路径未注入 | P1 准出条件仍未满足，不得标记通过 |
+| 发现适配逐类实测：上游映射变化、证据失效、跨项目冲突、Node 两种映射分支的额外访问 | 23 类映射与许可矩阵有单元测试；跨项目与上游变化未实测 | P2 准出条件仍未满足，待补 |
+| 清单资源的已知工程限制：流式解析非恒定内存，合法记录集合须完整驻留，写回另有缓冲，异常超长字符串与大量合法记录仍消耗相应资源 | 维护者裁决不设固定字节数或业务上限，不新增公开配置、第三方依赖或存储机制；这不表示异常输入的资源问题已解决 | 已知工程限制保留。重审条件：实际规模数据、资源事故或独立审查证据（见 [运行日志归属与轮转](../design/observability.md#运行日志归属与轮转)） |
+| 存量用例的输出字符串断言 | 已审查 11 个仅断言退出码与输出的用例：未接通命令用例已补状态断言；其余以候选行缺失、退出码或报告文本体现业务结果，无副作用声明，记为已审查 | 新增用例断言文件状态与退出码 |
+| R01 运行日志保留与所有权 | 已按 ADR-SAFE-048 实现并通过测试，归属令牌（版本 2）取代“仅凭身份”的认领。残留：归属头可被能读取日志的本地用户复制（遵守可信本地文件系统边界，不防御同权限恶意用户）；Windows 硬链接与重命名语义、目录同步、`BCryptGenRandom` 未原生验证；其他 Unix 平台无已核验的随机源，会降级 | 不标记为原生通过 |
+| Windows 重解析点（L-05 之外的复审要求） | `read_entries` 等入口把无法识别的重解析点（不带 name‑surrogate 位的 tag）归为不可放行；判定表已在 Linux 单元测试，Junction 三个用例在 `tests/windows_reparse.rs`，仅通过目标静态检查。无法识别的 tag 无法在测试中伪造，其端到端行为未验证 | 原生 Windows 运行前不得记为通过 |
+| 位置无法核实的扫描根保守停止全部候选 | `l03_unverifiable_alias_root_*` 与不存在根的对照已测；该保守范围比“只停止受影响候选”更宽，因为链接根的真实位置在不跟随链接的前提下无法证明 | 如维护者希望缩小范围，须另行裁决 |
+| 排除路径身份解析 | `resolve_exclusion_identities` 只读取配置中排除路径自身的元数据，并跟随链接以扩大排除范围；不读取排除目录内容 | 作为已知取舍记录；不属于扫描根的核验链 |
 | 历史追加、查询、尾行恢复 | P4 未授权实施 | 不适用于本轮 |
 | 真实删除、删除结果未知、受限只读重试 | P5 未授权实施 | 不适用于本轮 |
 | daemon 调度、配置重载、信号退出 | P6 未授权实施 | 不适用于本轮 |
@@ -99,7 +207,8 @@
 | thiserror | 2.0.21 | MIT OR Apache-2.0 | 1.77 | 可判别错误类型 |
 | tracing | 0.1.45 | MIT | 1.71.0 | 事件分级 |
 | tracing-subscriber | 0.3.24 | MIT | 1.71.0 | 文件层与标准错误层的格式化 |
-| rustix | 1.1.6（仅 Linux，`fs` 特性） | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 1.65 | `statx` 挂载 ID 与 `O_NOFOLLOW` |
+| rustix | 1.1.6（仅 Linux，`fs`、`rand` 特性） | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 1.65 | `statx` 挂载 ID、`O_NOFOLLOW`、`getrandom`（归属令牌） |
 | tempfile | 3.27.0（dev） | MIT OR Apache-2.0 | 1.63 | 测试沙箱 |
+| windows-sys | 0.101.0（仅 Windows 目标） | MIT OR Apache-2.0 | 1.85 | 句柄身份、链接数与 reparse 标签的只读查询；启用 Win32_Foundation、Win32_Security_Cryptography（仅 `BCryptGenRandom`）、Win32_Storage_FileSystem、Win32_System_SystemServices；`unsafe` 仅位于平台访问模块的 FFI 段 |
 
-Windows 平台依赖 `windows-sys` 尚未加入，待实现 Windows 身份能力时再按资格流程引入。
+Windows 只读观察依赖 windows-sys 已按维护者批准加入，详见 [Windows 只读观察依赖与交叉检查](../engineering/build-and-release.md#windows-只读观察依赖与交叉检查)。

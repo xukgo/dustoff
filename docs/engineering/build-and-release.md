@@ -25,8 +25,8 @@
 | 场景 | 已确认的工程边界 |
 | --- | --- |
 | 通用文件访问 | 优先标准库，平台专属操作集中在[平台访问职责](../design/architecture.md#运行模型)内，限制不安全代码的可见范围 |
-| Linux | 仅在该目标直接引入 rustix，按需启用目录描述符、受限路径解析等能力 |
-| Windows | 仅在该目标直接引入 windows-sys，按需启用句柄、属性、身份和文件操作所需模块 |
+| Linux | 仅在该目标直接引入 rustix，按需启用目录描述符、受限路径解析等能力。运行时读取 `/proc/self/mountinfo`（标准库，单次运行一次），缺少 procfs、不可读或无法解析时是整体失败（退出码 1，本轮不执行扫描），见[绑定挂载别名保护](../design/discovery.md#别名保护的失败范围) |
+| Windows | 仅在该目标直接引入 windows-sys，按需启用句柄、属性、身份和文件操作所需模块。没有 Linux 的挂载快照：挂载 ID 核验不适用（不是占位值），由对象身份、卷序列号与重解析点检查承担，见[挂载快照的平台适用性](../design/discovery.md#挂载快照的平台适用性) |
 | 单实例锁、[日志目录锁](../design/architecture.md#日志目录互斥)、[历史文件锁](../design/architecture.md#历史文件互斥)与构建锁 | 使用标准库 `std::fs::File`，轮次锁与构建锁采用非阻塞排他锁，历史查询采用非阻塞共享锁 [try_lock_shared](https://doc.rust-lang.org/std/fs/struct.File.html#method.try_lock_shared)（自 Rust 1.89 稳定），区分竞争与其他 I/O 错误，不直接依赖 fs4。前两把锁使用专用锁文件，真实轮次直接锁定历史文件，须验证同一持锁句柄可读取尾行并追加且不截断，构建锁只探测现有对象，不得为了获得锁修改产物权限 |
 
 见 [ADR-ENG-001](../adr/topics/engineering.md#adr-eng-001) 和 [ADR-ENG-002](../adr/topics/engineering.md#adr-eng-002)。研究版本未锁定。正式启用前须通过[平台和锁验收](../design/verification.md#平台与锁互操作)，并验证[可信本地环境下的身份与路径防护](../design/architecture.md#平台安全与依赖选型)。
@@ -56,7 +56,7 @@
 | 边界 | 已确认选型与职责 |
 | --- | --- |
 | daemon 退出 | Linux 用 signal-hook 的 flag 注册 SIGINT 和 SIGTERM。Windows 用已有 windows-sys 的 SetConsoleCtrlHandler 接收控制台 Ctrl+C。回调只设置退出请求，禁止执行清理、写日志或释放轮次资源。不得将控制台处理等同于原生服务停止通知 |
-| 运行日志 | tracing 产生事件，tracing-subscriber 分级和格式化，Dustoff 使用 Rust 标准库同步写入文件、按大小轮转并限制保留数量，不直接引入 file-rotate。禁止把历史 JSONL 接到轮转器或用日志回调返回值推定审计成功 |
+| 运行日志 | tracing 产生事件，tracing-subscriber 分级和格式化，Dustoff 使用 Rust 标准库同步写入文件、按大小轮转，并按已证明归属的清单限制保留数量；清单以 serde 与 serde_json 读写，按句柄核验后流式解析（非恒定内存，已知限制见同一页面的运行日志归属节），不设固定上限，格式见[运行日志归属与轮转](../design/observability.md#运行日志归属与轮转)，不直接引入 file-rotate。禁止把历史 JSONL 接到轮转器或用日志回调返回值推定审计成功 |
 | 时间戳 | 复用 humantime 输出 RFC3339 UTC 时间戳。闲置判断使用原始时间精度，不解析展示字符串反推。无需直接引入 chrono |
 | 错误 | thiserror 定义可判别错误，标准库 Result 传播，保留底层原因及操作上下文。入口转换退出状态，不直接依赖 anyhow |
 | 测试 | tempfile 仅为开发依赖。使用 TempDir 隔离项目、链接目标、配置、锁、运行日志和历史，禁止访问真实用户目录 |
@@ -66,3 +66,32 @@
 记录模块直接向编排返回必要事件的同步写入结果。禁止仅凭 tracing 事件已发出、后台队列已接收或文件打开成功就放行删除。开始事件不得因控制台级别被过滤。检查现有长度、轮转、清退旧日志、重新打开、写完整事件和排空应用缓冲的错误均须可见。发生错误按[运行日志失效与恢复](../design/observability.md#运行日志失效与恢复)处理。轮转中断后须重新核验文件归属与实际状态，禁止为恢复而覆盖未知文件、追随链接或重放清理。
 
 依据见 [ADR-ENG-010](../adr/topics/engineering.md#adr-eng-010)、[ADR-ENG-013](../adr/topics/engineering.md#adr-eng-013) 和 [ADR-ENG-012](../adr/topics/engineering.md#adr-eng-012)。本组未锁定具体版本，直接依赖限制不排除间接依赖。
+
+## Windows 只读观察依赖与交叉检查
+
+维护者已批准 Windows 只读观察所需的 `windows-sys`，仅用于身份、链接数与重解析点的只读查询，不授权删除或属性修改；2026-12-16 另确认其 `Win32_Security_Cryptography` 特性仅用于 `BCryptGenRandom`（归属令牌随机源），不扩大其他 API 的使用范围，`rustix` 同理仅启用 `rand`。依赖只在 Windows 目标下引入，Linux 构建图不含该依赖。`unsafe` 仅位于平台访问模块的 FFI 段，每个调用紧邻 `SAFETY` 注释并由 `#[expect(unsafe_code)]` 标明范围。
+
+### 依赖与特性
+
+| 依赖 | 版本与约束 | 许可证 | 声明 MSRV | 启用特性 | 用途 |
+| --- | --- | --- | --- | --- | --- |
+| windows-sys | 0.101.0（Cargo.toml 声明，锁文件固定） | MIT OR Apache-2.0 | 1.85 | Win32_Foundation、Win32_Security_Cryptography、Win32_Storage_FileSystem、Win32_System_SystemServices | 句柄身份（GetFileInformationByHandle）、链接数、reparse 标签（GetFileInformationByHandleEx）；`Win32_Security_Cryptography` 仅用于 `BCryptGenRandom` 取得归属令牌随机数（2026-12-16 维护者批准归属头，未新增 crate） |
+| rustix（仅 Linux） | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 1.65 | fs、rand | `rand` 仅用于 `getrandom` 取得归属令牌随机数，未新增 crate，锁文件无新增包 |
+
+### 交叉检查命令
+
+| 检查 | 命令 | 本轮结果 |
+| --- | --- | --- |
+| 交叉编译检查 | `cargo +1.94.0 check --locked --all-targets --target x86_64-pc-windows-gnu` | 通过 |
+| 交叉 clippy | `cargo +1.94.0 clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings` | 通过 |
+| 交叉测试构建与运行 | `cargo +1.94.0 test --locked --target x86_64-pc-windows-gnu` | 未执行：本机缺 `x86_64-w64-mingw32-dlltool` 与 mingw-w64 链接器，也没有 wine |
+
+Windows 目标图中同时存在 windows-sys 0.61.2，由 tracing-subscriber（经 nu-ansi-term）、tempfile 与 winapi-util 传递引入，属上游依赖，并非本项目直接选型。
+
+`tests/windows_reparse.rs` 是仅在 Windows 编译的原生条件测试（Junction 保留入口、候选本身为 Junction、不穿越 Junction），本机只能做目标静态检查（`check` 与 `clippy` 通过），从未在原生 Windows 运行，不得记为通过。
+
+访问顺序测试（`tests/access_trace.rs`）用 `strace -f -e trace=%file` 记录真实系统调用轨迹，要求 `strace` 可用且允许跟踪自己的子进程；缺失时用例失败而不是跳过。挂载测试（`tests/bind_mount_roots.rs`、`tests/verification_gaps.rs`）要求 `unshare -Urm` 可用，别名保护用例另需能在命名空间内 `mount --bind` 与 `mount -t tmpfs`。“mountinfo 不可读”的失败语义只用进程内合成快照验证；在真实命名空间中覆盖 `/proc/self/mountinfo` 的端到端用例未执行（见[验证](../design/verification.md#第三轮复审修复验收)的未验证项）。
+
+访问边界类测试依赖权限屏障（mode 000 的目录）：须以非 root 用户运行，以 root 运行时这些用例会失败而不是静默通过。
+
+交叉编译与静态检查通过不构成 Windows 行为验证。Windows 行为须在原生环境执行 `cargo test --locked`，或在具备 mingw-w64 与 wine 的环境执行交叉测试后方可记为通过。

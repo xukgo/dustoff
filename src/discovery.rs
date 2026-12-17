@@ -5,18 +5,16 @@
 //! 与优先级全部由本模块裁定。发现阶段只读，不产生任何删除权限。
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use kondo_lib::ProjectType;
 
-use crate::config::Snapshot;
-use crate::license::{self, Level};
+use crate::license::{self, Level, Refusal};
 use crate::platform::{self, FileIdentity};
-use crate::project::{self, EntryInfo, EntryKind};
+use crate::project::{self, EntryInfo, EntryKind, read_entries};
 use crate::rules::MatchKind;
+use crate::shield::{Gate, Guard, marker_present_any};
 
 /// 候选来源。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +66,9 @@ pub struct Issue {
 pub struct DiscoveryReport {
     pub candidates: Vec<Candidate>,
     pub issues: Vec<Issue>,
+    /// 位置无法核实的扫描根（沿途为链接、连接点或无法读取）。其真实位置未知，
+    /// 无法证明它不在某个候选的范围内，因此发现结束时保守停止全部候选（见 [`discover`]）。
+    unverified: Vec<PathBuf>,
 }
 
 impl DiscoveryReport {
@@ -80,115 +81,153 @@ impl DiscoveryReport {
     }
 }
 
-/// 读取目录项（不跟随链接）。任一条目元数据失败都使整个目录读取失败，不得当作空目录。
-pub fn read_entries(dir: &Path) -> io::Result<Vec<EntryInfo>> {
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let kind = if file_type.is_symlink() {
-            EntryKind::Symlink
-        } else if file_type.is_dir() {
-            EntryKind::Dir
-        } else if file_type.is_file() {
-            EntryKind::File
-        } else {
-            EntryKind::Other
-        };
-        out.push(EntryInfo {
-            name: entry.file_name(),
-            kind,
-        });
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
-}
-
 /// 执行一次完整发现：遍历全部扫描根，合并候选并去重。
-pub fn discover(snap: &Snapshot) -> DiscoveryReport {
+///
+/// 保护依据 [`Guard`] 由编排层在取得挂载快照之后准备完成，发现与评估共用同一份；挂载快照的读取或解析失败是整体性故障，
+/// 由编排层在发现之前处理（退出码 1，本轮不执行扫描），不会进入本函数。
+pub fn discover(guard: &Guard) -> DiscoveryReport {
     let mut report = DiscoveryReport::default();
-    for root in &snap.scan_roots {
-        discover_root(snap, root, &mut report);
+    for root in &guard.config().scan_roots {
+        discover_root(guard, root, &mut report);
     }
+    stop_candidates_for_unverified_roots(&mut report);
     dedupe(&mut report);
     report.candidates.sort_by(|a, b| a.path.cmp(&b.path));
     report
 }
 
-/// 词法排除判断：路径等于排除目录或位于其下（按路径分量比较，`archive` 不影响 `archive-old`）。
-pub fn is_excluded(snap: &Snapshot, path: &Path) -> bool {
-    snap.exclude_paths
-        .iter()
-        .any(|excluded| path.starts_with(excluded))
+/// 存在位置无法核实的扫描根时，保守停止全部候选：该根可能位于任一候选内部，
+/// 父候选对独立根的保护无法证明有效（不得因入口被拒绝而撤销这份保护，也不得放行）。
+fn stop_candidates_for_unverified_roots(report: &mut DiscoveryReport) {
+    let Some(first) = report.unverified.first().cloned() else {
+        return;
+    };
+    let count = report.unverified.len();
+    let stopped: Vec<PathBuf> = report
+        .candidates
+        .drain(..)
+        .map(|candidate| candidate.path)
+        .collect();
+    for path in stopped {
+        report.push(
+            &path,
+            IssueKind::Error,
+            format!(
+                "扫描根 {} 的位置无法核实（共 {count} 个），无法证明它不在该候选范围内，停止评估该候选",
+                crate::display::show_path(&first)
+            ),
+        );
+    }
 }
 
 /// 检查扫描根入口。根本身或其沿途目录被排除/带豁免标记时整棵根被剪枝。
-fn discover_root(snap: &Snapshot, root: &Path, report: &mut DiscoveryReport) {
-    match chain_prune(snap, root) {
-        Ok(None) => {}
-        Ok(Some(reason)) => return report.push(root, IssueKind::Pruned, reason),
-        Err(reason) => return report.push(root, IssueKind::Error, reason),
+///
+/// 由外向内逐级核验：每个目录通过核验之后，才读取其下一层的元数据；根自身的类型最后才读取。
+fn discover_root(guard: &Guard, root: &Path, report: &mut DiscoveryReport) {
+    match guard.gate(root) {
+        Gate::Open => {}
+        Gate::Pruned(hit) => return report.push(root, IssueKind::Pruned, hit.why),
+        Gate::Missing => return report.push(root, IssueKind::Error, "扫描根不存在"),
+        Gate::Unverifiable(reason) => {
+            report.unverified.push(root.to_path_buf());
+            return report.push(root, IssueKind::Error, reason);
+        }
     }
-    let meta = match platform::symlink_meta_opt(root) {
-        Ok(Some(meta)) => meta,
+    match platform::symlink_meta_opt(root) {
+        Ok(Some(meta)) if meta.is_dir() => {}
+        Ok(Some(_)) => return report.push(root, IssueKind::Error, "扫描根不是目录"),
         Ok(None) => return report.push(root, IssueKind::Error, "扫描根不存在"),
         Err(err) => return report.push(root, IssueKind::Error, format!("无法访问扫描根: {err}")),
+    }
+    let mount = match platform::mount_id(root) {
+        Ok(mount) => mount,
+        Err(err) => {
+            return report.push(
+                root,
+                IssueKind::Error,
+                format!("无法核验扫描根挂载身份: {err}"),
+            );
+        }
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return report.push(
-            root,
-            IssueKind::Error,
-            "扫描根不是普通目录（为链接或其他类型）",
-        );
-    }
-    match platform::mount_id(root) {
-        Ok(mount) => walk(snap, root, mount, report),
-        Err(err) => report.push(
-            root,
-            IssueKind::Error,
-            format!("无法核验扫描根挂载身份: {err}"),
-        ),
+    match alias_protection(guard, root, mount) {
+        Ok(None) => walk(guard, root, mount, report),
+        Ok(Some(reason)) => report.push(root, IssueKind::Pruned, reason),
+        // 只影响本扫描根：位置本身已核实，不在这棵根之内的候选不受影响。
+        Err(reason) => report.push(root, IssueKind::Error, reason),
     }
 }
 
-/// 从覆盖该入口的最外层配置根起，逐层检查排除与豁免标记（不向最外层根之外查找）。
-fn chain_prune(snap: &Snapshot, root: &Path) -> Result<Option<String>, String> {
-    let outer = snap
-        .scan_roots
+/// 经绑定挂载的其他入口是否使本扫描根受保护。
+///
+/// 三种结果必须区分：`Ok(Some)` 已确认某个别名入口位于受保护范围，剪枝；`Ok(None)` 已确认没有冲突；
+/// `Err` 无法可靠判断，调用方不得当作“没有冲突”，不进入该根。
+///
+/// 别名来自准备保护依据时对该根做的那一次挂载关系推导（[`Guard::relations`]，不重复计算，故障原因原样保留）。
+/// 它们只是 mountinfo 推出的候选，不是已证明的对象身份：每个别名都走与普通入口相同的由外向内核验 [`Guard::gate`]，
+/// 受保护时在最外层的失败节点处停止，不读取其下任何内容；通过时再核验目录对象身份与挂载 ID 都与本入口一致，
+/// 不一致说明 mountinfo 与实际不符，按无法判断处理。
+fn alias_protection(guard: &Guard, root: &Path, mount: u64) -> Result<Option<String>, String> {
+    let relations = match guard.relations(root) {
+        Some(Ok(relations)) => relations,
+        Some(Err(why)) => return Err(format!("无法推导绑定挂载的保护范围: {why}")),
+        None => return Err("扫描根没有对应的挂载关系推导结果".into()),
+    };
+    relations
+        .confirm_mount(mount)
+        .map_err(|why| format!("无法核验绑定挂载别名: {why}"))?;
+    let mut aliases = relations
+        .entries
         .iter()
-        .filter(|candidate| root.starts_with(candidate))
-        .min_by_key(|candidate| candidate.components().count())
-        .map(PathBuf::as_path)
-        .unwrap_or(root);
-    for node in root.ancestors().take_while(|node| node.starts_with(outer)) {
-        if is_excluded(snap, node) {
-            return Ok(Some("位于全局排除路径下".into()));
-        }
-        if marker_present(node, &snap.ignore_marker)? {
-            return Ok(Some("沿途存在豁免标记".into()));
+        .filter_map(|entry| entry.alias.as_deref().map(|path| (path, entry.mount)))
+        .peekable();
+    if aliases.peek().is_none() {
+        return Ok(None);
+    }
+    let own = platform::identity_at(root).map_err(|err| format!("无法读取扫描根身份: {err}"))?;
+    let mut unreliable: Option<String> = None;
+    for (alias, alias_mount) in aliases {
+        let shown = crate::display::show_path(alias);
+        match guard.gate(alias) {
+            Gate::Pruned(hit) => {
+                return Ok(Some(format!(
+                    "经绑定挂载的另一入口 {shown} 位于受保护范围（{}）",
+                    hit.why
+                )));
+            }
+            Gate::Open => {
+                let same = platform::identity_at(alias).map(|id| id == own);
+                let mounted = platform::mount_id(alias).map(|id| id == alias_mount);
+                if !matches!((same, mounted), (Ok(true), Ok(true))) {
+                    unreliable.get_or_insert(format!(
+                        "挂载信息推出的别名 {shown} 与实际观察不一致，无法判断它是否为同一目录"
+                    ));
+                }
+            }
+            Gate::Missing => {
+                unreliable
+                    .get_or_insert(format!("挂载信息推出的别名 {shown} 实际不存在，无法判断"));
+            }
+            Gate::Unverifiable(why) => {
+                unreliable.get_or_insert(format!("无法核验别名入口 {shown}: {why}"));
+            }
         }
     }
-    Ok(None)
-}
-
-fn marker_present(dir: &Path, marker: &str) -> Result<bool, String> {
-    platform::symlink_meta_opt(&dir.join(marker))
-        .map(|meta| meta.is_some())
-        .map_err(|err| format!("无法核实豁免标记 {}: {err}", dir.display()))
+    unreliable.map_or(Ok(None), Err)
 }
 
 /// 遍历一个真实目录。调用前目录自身已通过入口与挂载检查。
-fn walk(snap: &Snapshot, dir: &Path, mount: u64, report: &mut DiscoveryReport) {
+fn walk(guard: &Guard, dir: &Path, mount: u64, report: &mut DiscoveryReport) {
+    let snap = guard.config();
     let entries = match read_entries(dir) {
         Ok(entries) => entries,
         Err(err) => return report.push(dir, IssueKind::Error, format!("读取目录失败: {err}")),
     };
-    if marker_present_in(&entries, &snap.ignore_marker) {
+    if entries.iter().any(|entry| snap.is_marker_name(&entry.name)) {
         return report.push(dir, IssueKind::Pruned, "存在豁免标记，整棵子树受保护");
     }
 
     let types = project::detect(&entries);
-    let decided = decide(snap, dir, mount, &entries, &types, report);
+    let decided = decide(guard, dir, mount, &entries, &types, report);
     let decided_paths: BTreeSet<PathBuf> = decided.iter().map(|c| c.path.clone()).collect();
     report.candidates.extend(decided);
 
@@ -197,26 +236,38 @@ fn walk(snap: &Snapshot, dir: &Path, mount: u64, report: &mut DiscoveryReport) {
         if decided_paths.contains(&child) {
             continue;
         }
-        if snap.scan_roots.contains(&child) {
-            report.push(&child, IssueKind::Pruned, "由独立扫描根处理");
-            continue;
+        match guard.is_scan_root(&child) {
+            Ok(true) => {
+                report.push(&child, IssueKind::Pruned, "由独立扫描根处理");
+                continue;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                report.push(
+                    &child,
+                    IssueKind::Error,
+                    format!("无法核验独立扫描根身份: {err}"),
+                );
+                continue;
+            }
         }
-        if is_excluded(snap, &child) {
-            report.push(&child, IssueKind::Pruned, "位于全局排除路径下");
-            continue;
+        match guard.protection(&child) {
+            Ok(Some(hit)) => {
+                report.push(&child, IssueKind::Pruned, hit.why);
+                continue;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                report.push(&child, IssueKind::Error, format!("无法核验保护范围: {err}"));
+                continue;
+            }
         }
         match platform::mount_id(&child) {
-            Ok(child_mount) if child_mount == mount => walk(snap, &child, child_mount, report),
+            Ok(child_mount) if child_mount == mount => walk(guard, &child, child_mount, report),
             Ok(_) => report.push(&child, IssueKind::Pruned, "挂载边界，不进入"),
             Err(err) => report.push(&child, IssueKind::Error, format!("无法核验挂载身份: {err}")),
         }
     }
-}
-
-fn marker_present_in(entries: &[EntryInfo], marker: &str) -> bool {
-    entries
-        .iter()
-        .any(|entry| entry.name == std::ffi::OsStr::new(marker))
 }
 
 /// 内置建议与自定义命中的合并状态，按候选路径聚合。
@@ -235,20 +286,20 @@ struct Suggestion {
 
 /// 在本目录内裁定候选：自定义命中优先，内置建议需许可或证据，精确授权可补足许可。
 fn decide(
-    snap: &Snapshot,
+    guard: &Guard,
     dir: &Path,
     mount: u64,
     entries: &[EntryInfo],
     types: &[ProjectType],
     report: &mut DiscoveryReport,
 ) -> Vec<Candidate> {
-    let Some(project_id) = identity_of_dir(dir) else {
-        report.push(
-            dir,
-            IssueKind::Error,
-            "无法核验项目目录身份，本目录不产生候选",
-        );
-        return Vec::new();
+    let snap = guard.config();
+    let project_id = match identity_of_dir(dir) {
+        Ok(id) => id,
+        Err(reason) => {
+            report.push(dir, IssueKind::Error, format!("{reason}，本目录不产生候选"));
+            return Vec::new();
+        }
     };
     let mut merged: BTreeMap<PathBuf, Merged> = BTreeMap::new();
 
@@ -257,7 +308,7 @@ fn decide(
         let view = project::project_view(project_type, dir);
         let label = view.type_name().to_owned();
         for rel in view.artifact_dirs() {
-            let path = match resolve_builtin(snap, dir, rel, mount) {
+            let path = match resolve_builtin(guard, dir, rel, mount) {
                 Ok(Some(path)) => path,
                 Ok(None) => continue,
                 Err((kind, reason)) => {
@@ -268,7 +319,9 @@ fn decide(
             let entry = merged.entry(path.clone()).or_default();
             let licensed = match license::level(key, rel) {
                 Level::Direct => Ok(true),
-                Level::Evidence => license::evidence_holds(key, &path, dir),
+                Level::Evidence => license::evidence_holds(key, &path, dir, &|p: &Path| {
+                    evidence_guard(guard, p, mount)
+                }),
                 Level::Closed => Ok(false),
             };
             match licensed {
@@ -315,9 +368,35 @@ fn decide(
         if merged.failed {
             continue;
         }
-        if is_excluded(snap, &path) {
-            report.push(&path, IssueKind::Pruned, "位于全局排除路径下");
+        match guard.protection(&path) {
+            Ok(Some(hit)) => {
+                report.push(&path, IssueKind::Pruned, hit.why);
+                continue;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                report.push(&path, IssueKind::Error, format!("无法核验保护范围: {err}"));
+                continue;
+            }
+        }
+        if is_vcs_metadata(&path) {
+            report.push(&path, IssueKind::Pruned, "版本控制元数据目录不得作为候选");
             continue;
+        }
+        match guard.is_scan_root(&path) {
+            Ok(true) => {
+                report.push(&path, IssueKind::Pruned, "扫描根本身不得作为候选");
+                continue;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                report.push(
+                    &path,
+                    IssueKind::Error,
+                    format!("无法核验独立扫描根身份: {err}"),
+                );
+                continue;
+            }
         }
         let path_id = match candidate_identity(&path) {
             Ok(Some(id)) => id,
@@ -330,6 +409,21 @@ fn decide(
                 continue;
             }
         };
+        match platform::mount_id(&path) {
+            Ok(path_mount) if path_mount == mount => {}
+            Ok(_) => {
+                report.push(&path, IssueKind::Pruned, "候选为挂载点，跨越挂载边界");
+                continue;
+            }
+            Err(err) => {
+                report.push(
+                    &path,
+                    IssueKind::Error,
+                    format!("无法核验候选挂载身份: {err}"),
+                );
+                continue;
+            }
+        }
         let all_licensed = merged.suggestions.iter().all(|s| s.licensed);
         let has_suggestion = !merged.suggestions.is_empty();
         let owners_from_suggestions = unique_keys(merged.suggestions.iter().map(|s| s.key));
@@ -398,9 +492,34 @@ fn unique_keys(keys: impl Iterator<Item = &'static str>) -> Vec<&'static str> {
     out
 }
 
-fn identity_of_dir(dir: &Path) -> Option<FileIdentity> {
-    let meta = platform::symlink_meta_opt(dir).ok()??;
-    platform::identity(&meta).ok()
+/// 项目目录身份：无法读取或核验时返回错误，不得静默视为未知。
+fn identity_of_dir(dir: &Path) -> Result<FileIdentity, String> {
+    platform::identity_at(dir).map_err(|err| format!("无法核验项目目录身份: {err}"))
+}
+
+/// 版本控制元数据目录名（修复 R02）。
+fn is_vcs_metadata(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(".git" | ".hg" | ".svn")
+    )
+}
+
+/// 证据路径上每个目录的守卫：排除与挂载边界（修复 R04、L-04）。豁免标记由候选遍历统一处理。
+///
+/// 全局排除与挂载边界是已证明的独立保护分支，返回 `Protected`（不进入，不是故障）；
+/// 排除身份或挂载身份无法核验是真实故障，返回 `Fault`。
+fn evidence_guard(guard: &Guard, dir: &Path, mount: u64) -> Result<(), Refusal> {
+    match guard.protection(dir) {
+        Ok(Some(hit)) => return Err(Refusal::Protected(format!("证据路径{}", hit.why))),
+        Ok(None) => {}
+        Err(err) => return Err(Refusal::Fault(format!("无法核验证据路径保护范围: {err}"))),
+    }
+    match platform::mount_id(dir) {
+        Ok(child_mount) if child_mount == mount => Ok(()),
+        Ok(_) => Err(Refusal::Protected("证据路径跨越挂载边界".into())),
+        Err(err) => Err(Refusal::Fault(format!("无法核验证据路径挂载身份: {err}"))),
+    }
 }
 
 /// 候选必须是真实目录；链接与非目录返回 `Ok(None)`。身份不可核验返回错误。
@@ -410,10 +529,13 @@ fn candidate_identity(path: &Path) -> Result<Option<FileIdentity>, String> {
     let Some(meta) = meta else {
         return Ok(None);
     };
+    if platform::unrecognized_reparse(&meta) {
+        return Err("候选是无法识别的重解析点，无法核实边界".into());
+    }
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(None);
     }
-    platform::identity(&meta)
+    platform::identity_at(path)
         .map(Some)
         .map_err(|err| format!("无法核验候选身份: {err}"))
 }
@@ -421,7 +543,7 @@ fn candidate_identity(path: &Path) -> Result<Option<FileIdentity>, String> {
 /// 沿内置相对路径逐层确认：不跟随链接，不进入排除、挂载或带豁免标记的中间目录。
 /// 返回 `Ok(None)` 表示路径不存在或不是目录（非候选）。
 fn resolve_builtin(
-    snap: &Snapshot,
+    guard: &Guard,
     dir: &Path,
     rel: &str,
     dir_mount: u64,
@@ -439,11 +561,23 @@ fn resolve_builtin(
         if meta.file_type().is_symlink() {
             return Err((IssueKind::Pruned, "内置路径经过链接，不跟随".into()));
         }
+        if platform::unrecognized_reparse(&meta) {
+            return Err((
+                IssueKind::Error,
+                "内置路径含无法识别的重解析点，无法核实边界".into(),
+            ));
+        }
         if !meta.is_dir() {
             return Ok(None);
         }
-        if is_excluded(snap, &current) {
-            return Err((IssueKind::Pruned, "内置路径位于全局排除路径下".into()));
+        match guard.protection(&current) {
+            Ok(Some(hit)) => {
+                return Err((IssueKind::Pruned, format!("内置路径{}", hit.why)));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err((IssueKind::Error, format!("无法核验内置路径保护范围: {err}")));
+            }
         }
         let child_mount = platform::mount_id(&current)
             .map_err(|err| (IssueKind::Error, format!("无法核验内置路径挂载身份: {err}")))?;
@@ -453,7 +587,7 @@ fn resolve_builtin(
         mount = child_mount;
         let is_intermediate = index + 1 < segments.len();
         if is_intermediate
-            && marker_present(&current, &snap.ignore_marker)
+            && marker_present_any(&current, guard.config())
                 .map_err(|reason| (IssueKind::Error, reason))?
         {
             return Err((IssueKind::Pruned, "内置路径中间目录存在豁免标记".into()));
@@ -486,4 +620,236 @@ fn dedupe(report: &mut DiscoveryReport) {
         }
     }
     report.candidates = by_path.into_values().collect();
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod alias_tests {
+    //! 挂载快照失败与无法对应的语义（进程内合成快照 + 真实临时目录）。
+    //! 真实绑定挂载下的保护关系见 tests/bind_mount_roots.rs。
+
+    use super::*;
+    use crate::mounts::MountView;
+    use crate::mounts::Relations;
+    use crate::testkit::{TestResult, prepare, project, run, snapshot, view};
+    use std::fs;
+
+    fn errors(report: &DiscoveryReport) -> Vec<&Issue> {
+        report
+            .issues
+            .iter()
+            .filter(|issue| issue.kind == IssueKind::Error)
+            .collect()
+    }
+
+    #[test]
+    fn an_unmappable_scan_root_is_a_local_failure_and_other_roots_continue() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (p1, p2) = (dir.path().join("p1"), dir.path().join("p2"));
+        project(&p1)?;
+        project(&p2)?;
+        let snap = snapshot(&[&p1, &p2], &[])?;
+        let id = platform::mount_id(&p1)?;
+        // 快照声称 p1 位于另一个挂载 999999，而内核实际报告的是 id：二者不一致。
+        let report = run(
+            &snap,
+            view(
+                &p1,
+                &format!("999999 {id} 9:9 /x {} rw - ext4 x rw\n", p1.display()),
+            ),
+        )?;
+        let failed: Vec<_> = errors(&report);
+        assert_eq!(failed.len(), 1, "{:?}", report.issues);
+        assert_eq!(failed[0].path, p1);
+        assert!(failed[0].reason.contains("不一致"), "{}", failed[0].reason);
+        assert_eq!(report.candidates.len(), 1, "其他根不受影响");
+        assert!(report.candidates[0].path.starts_with(&p2));
+        assert!(
+            !report.candidates.iter().any(|c| c.path.starts_with(&p1)),
+            "无法判断的根不得被遍历"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_linux_root_without_aliases_is_still_refused_when_the_snapshot_mount_id_differs()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (p1, p2) = (dir.path().join("p1"), dir.path().join("p2"));
+        project(&p1)?;
+        project(&p2)?;
+        let snap = snapshot(&[&p1, &p2], &[])?;
+        let actual = platform::mount_id(&p1)?;
+        let guard = prepare(&snap, view(&p1, ""))?;
+        let related = guard
+            .relations(&p1)
+            .and_then(|found| found.as_ref().ok())
+            .ok_or("快照应推导出关系")?
+            .clone();
+        assert!(related.entries.is_empty(), "前提：没有任何别名");
+        // 一致：正常扫描两个根。
+        assert_eq!(discover(&guard).candidates.len(), 2);
+        // 不一致：只拒绝 p1，p2 不受影响，且不进入 p1。
+        let guard = guard.with_relations(&p1, Ok(related.with_mount(actual + 1)));
+        let report = discover(&guard);
+        let failed = errors(&report);
+        assert_eq!(failed.len(), 1, "{:?}", report.issues);
+        assert_eq!(failed[0].path, p1);
+        assert!(
+            failed[0].reason.contains("无法核验绑定挂载别名")
+                && failed[0].reason.contains("与实际观察不一致"),
+            "{}",
+            failed[0].reason
+        );
+        assert_eq!(report.candidates.len(), 1);
+        assert!(report.candidates[0].path.starts_with(&p2));
+        Ok(())
+    }
+
+    /// L-19：没有挂载快照的平台（非 Linux）不得拿占位值与真实的非零挂载观察比较。
+    /// 在 Linux 上以真实的非零挂载观察与“无快照”的关系走同一条公共发现与评估路径。
+    #[test]
+    fn a_platform_without_a_mount_snapshot_scans_an_ordinary_root_with_a_nonzero_observation()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let p = dir.path().join("p");
+        project(&p)?;
+        let snap = snapshot(&[&p], &[])?;
+        assert_ne!(platform::mount_id(&p)?, 0, "前提：实际观察非零");
+        let guard =
+            prepare(&snap, view(&p, ""))?.with_relations(&p, Ok(Relations::without_snapshot()));
+        let report = discover(&guard);
+        assert!(errors(&report).is_empty(), "{:?}", report.issues);
+        assert_eq!(report.candidates.len(), 1, "{:?}", report.issues);
+        let outcomes = crate::evaluate::evaluate_all(
+            &guard,
+            report.candidates,
+            &crate::evaluate::ProtectedSet::default(),
+            std::time::SystemTime::now(),
+        );
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(&outcomes[0].verdict, crate::evaluate::Verdict::Eligible(_)),
+            "{:?}",
+            outcomes[0].verdict
+        );
+        Ok(())
+    }
+
+    /// 快照推出 `q` 是 `p` 的另一入口（`q` 是真实存在的普通目录，不是绑定挂载）。
+    fn claim_alias(p: &Path, q: &Path) -> Result<MountView, String> {
+        view(
+            p,
+            &format!(
+                "7777 {} 9:9 {} {} rw - ext4 x rw\n",
+                platform::mount_id(p).map_err(|err| err.to_string())?,
+                p.display(),
+                q.display()
+            ),
+        )
+    }
+
+    #[test]
+    fn an_alias_that_is_not_the_same_directory_is_unverifiable_not_conflict_free() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (p, q) = (dir.path().join("p"), dir.path().join("q"));
+        project(&p)?;
+        fs::create_dir_all(&q)?;
+        let snap = snapshot(&[&p], &[])?;
+        let report = run(&snap, claim_alias(&p, &q))?;
+        assert!(
+            report.candidates.is_empty(),
+            "无法判断时不得继续: {:?}",
+            report.candidates
+        );
+        let failed = errors(&report);
+        assert_eq!(failed.len(), 1, "{:?}", report.issues);
+        assert!(
+            failed[0].reason.contains("与实际观察不一致"),
+            "{}",
+            failed[0].reason
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_alias_that_does_not_exist_is_unverifiable() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (p, q) = (dir.path().join("p"), dir.path().join("missing"));
+        project(&p)?;
+        let snap = snapshot(&[&p], &[])?;
+        let report = run(&snap, claim_alias(&p, &q))?;
+        assert!(report.candidates.is_empty());
+        let failed = errors(&report);
+        assert_eq!(failed.len(), 1, "{:?}", report.issues);
+        assert!(
+            failed[0].reason.contains("实际不存在"),
+            "{}",
+            failed[0].reason
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_protected_alias_prunes_the_root_without_verifying_inside_the_protected_area() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let (p, q) = (dir.path().join("p"), dir.path().join("q"));
+        project(&p)?;
+        // q 被排除且不存在：词法排除先于任何文件系统访问，无需（也不能）核验它是否真是同一目录。
+        let snap = snapshot(&[&p], &[&q])?;
+        let report = run(&snap, claim_alias(&p, &q))?;
+        assert!(report.candidates.is_empty());
+        assert!(errors(&report).is_empty(), "{:?}", report.issues);
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.kind == IssueKind::Pruned
+                    && issue.path == p
+                    && issue.reason.contains("绑定挂载")),
+            "{:?}",
+            report.issues
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_mountinfo_of_this_process_keeps_an_ordinary_root_working() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let p = dir.path().join("p");
+        project(&p)?;
+        let snap = snapshot(&[&p], &[])?;
+        let report = run(&snap, MountView::load())?;
+        assert_eq!(report.candidates.len(), 1, "{:?}", report.issues);
+        assert!(errors(&report).is_empty(), "{:?}", report.issues);
+        Ok(())
+    }
+
+    #[test]
+    fn a_root_whose_protection_cannot_be_derived_is_a_local_failure_not_unprotected() -> TestResult
+    {
+        let dir = tempfile::tempdir()?;
+        let (p1, p2) = (dir.path().join("p1"), dir.path().join("p2"));
+        project(&p1)?;
+        project(&p2)?;
+        // p1 之下有两个同父同挂载点的挂载：无法确定哪个可见，推导该根的保护范围失败。
+        let parent = platform::mount_id(&p1)?;
+        let extra = format!(
+            "21 {parent} 9:9 {p}/sub1 {p}/target rw - ext4 x rw\n22 {parent} 9:9 {p}/sub2 {p}/target rw - ext4 x rw\n",
+            p = p1.display()
+        );
+        let snap = snapshot(&[&p1, &p2], &[])?;
+        let report = run(&snap, view(dir.path(), &extra))?;
+        let failed = errors(&report);
+        assert_eq!(failed.len(), 1, "{:?}", report.issues);
+        assert_eq!(failed[0].path, p1);
+        assert!(
+            failed[0].reason.contains("无法推导绑定挂载的保护范围"),
+            "{}",
+            failed[0].reason
+        );
+        assert_eq!(report.candidates.len(), 1, "其他根不受影响");
+        assert!(report.candidates[0].path.starts_with(&p2));
+        Ok(())
+    }
 }

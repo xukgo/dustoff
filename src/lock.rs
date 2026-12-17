@@ -62,7 +62,7 @@ pub fn acquire_exclusive(dir: &Path, file_name: &str) -> Result<Acquire, LockErr
     let path = dir.join(file_name);
     let before: Option<FileIdentity> = match platform::symlink_meta_opt(&path) {
         Ok(None) => None,
-        Ok(Some(meta)) if meta.is_file() => Some(identity_of(&meta, &path)?),
+        Ok(Some(meta)) if meta.is_file() => Some(identity_of(platform::identity_at(&path), &path)?),
         Ok(Some(_)) => {
             return Err(LockError::Unsafe {
                 path,
@@ -89,7 +89,7 @@ pub fn acquire_exclusive(dir: &Path, file_name: &str) -> Result<Acquire, LockErr
             reason: "打开的对象不是普通文件".into(),
         });
     }
-    let opened_id = identity_of(&opened, &path)?;
+    let opened_id = identity_of(platform::identity_of_file(&file), &path)?;
     if let Some(expected) = before
         && expected != opened_id
     {
@@ -106,8 +106,8 @@ pub fn acquire_exclusive(dir: &Path, file_name: &str) -> Result<Acquire, LockErr
     }
 }
 
-fn identity_of(meta: &fs::Metadata, path: &Path) -> Result<FileIdentity, LockError> {
-    platform::identity(meta).map_err(|err| LockError::Unsafe {
+fn identity_of(result: io::Result<FileIdentity>, path: &Path) -> Result<FileIdentity, LockError> {
+    result.map_err(|err| LockError::Unsafe {
         path: path.to_path_buf(),
         reason: format!("无法核验文件身份: {err}"),
     })

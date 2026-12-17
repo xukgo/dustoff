@@ -3,15 +3,22 @@
 mod cli;
 mod config;
 mod discovery;
+mod display;
 mod evaluate;
 mod license;
 mod lock;
+mod manifest;
+mod mounts;
+mod ownership;
 mod platform;
 mod project;
 mod report;
 mod rules;
 mod runlog;
 mod runner;
+mod shield;
+#[cfg(all(test, target_os = "linux"))]
+mod testkit;
 
 use std::process::ExitCode;
 

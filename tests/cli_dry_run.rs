@@ -1,216 +1,13 @@
-//! CLI 端到端测试：`run --dry-run` 的真实进程行为。
-//!
-//! 每个用例在独立的临时沙箱中运行，子进程的 HOME 与 XDG_CONFIG_HOME 均指向沙箱，
-//! 绝不触碰真实用户目录。跨进程锁用 `flock(1)` 在独立 shell 中持有，通过就绪信号同步，
-//! 不依赖固定 sleep。
-//!
-//! 文件身份、挂载与链接语义依赖 Linux 原生行为，相关用例仅在 Linux 上编译运行。
-
 #![cfg(target_os = "linux")]
+//! CLI 端到端测试：`run --dry-run` 的真实进程行为（辅助函数见 tests/common）。
 
+mod common;
+use common::*;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, SystemTime};
-
-type TestResult = Result<(), Box<dyn std::error::Error>>;
-
-struct Sandbox {
-    dir: tempfile::TempDir,
-}
-
-impl Sandbox {
-    fn new() -> io::Result<Self> {
-        let dir = tempfile::tempdir()?;
-        fs::create_dir_all(dir.path().join("home"))?;
-        fs::create_dir_all(dir.path().join("conf"))?;
-        fs::create_dir_all(dir.path().join("projects"))?;
-        Ok(Self { dir })
-    }
-
-    fn root(&self) -> &Path {
-        self.dir.path()
-    }
-
-    fn home(&self) -> PathBuf {
-        self.root().join("home")
-    }
-
-    fn projects(&self) -> PathBuf {
-        self.root().join("projects")
-    }
-
-    fn config(&self) -> PathBuf {
-        self.root().join("conf").join("config.toml")
-    }
-
-    fn log_dir(&self) -> PathBuf {
-        self.root().join("logs")
-    }
-
-    /// 写入配置。`{root}` 占位符替换为沙箱根目录的绝对路径。
-    fn write_config(&self, body: &str) -> io::Result<()> {
-        let text = body.replace("{root}", &self.root().display().to_string());
-        fs::write(self.config(), text)
-    }
-
-    fn default_config_body(&self) -> String {
-        String::from(
-            "scan_roots = [\"{root}/projects\"]\ndefault_idle_time = \"72h\"\n[logging]\nlog_dir = \"{root}/logs\"\n",
-        )
-    }
-
-    fn dustoff(&self, args: &[&str]) -> io::Result<Output> {
-        Command::new(env!("CARGO_BIN_EXE_dustoff"))
-            .env("HOME", self.home())
-            .env("XDG_CONFIG_HOME", self.home().join(".config"))
-            .arg("-c")
-            .arg(self.config())
-            .args(args)
-            .current_dir(self.root())
-            .output()
-    }
-
-    fn dry_run(&self) -> io::Result<Output> {
-        self.dustoff(&["run", "--dry-run"])
-    }
-}
-
-fn text(output: &Output) -> (String, String) {
-    (
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
-}
-
-fn code(output: &Output) -> i32 {
-    output.status.code().unwrap_or(-1)
-}
-
-/// 候选表中包含 `needle` 的那一行（状态列在前）。路径列在最后，不含尾随空格。
-fn candidate_row<'a>(stdout: &'a str, needle: &str) -> Option<&'a str> {
-    const STATUS: [&str; 4] = ["可清理", "选择性清理", "跳过(", "故障"];
-    stdout
-        .lines()
-        .find(|line| STATUS.iter().any(|status| line.starts_with(status)) && line.contains(needle))
-}
-
-/// 把目录树中的所有条目（含链接本身）的修改时间设为 `days` 天前。目录最后设置。
-fn age_tree(root: &Path, days: u64) -> io::Result<()> {
-    let when = SystemTime::now() - Duration::from_secs(days * 86_400);
-    let mut entries = Vec::new();
-    collect(root, &mut entries)?;
-    entries.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    for path in entries {
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let handle = File::open(&path)?;
-        handle.set_modified(when)?;
-    }
-    File::open(root)?.set_modified(when)?;
-    Ok(())
-}
-
-fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        let is_real_dir = fs::symlink_metadata(&path)?.is_dir();
-        out.push(path.clone());
-        if is_real_dir {
-            collect(&path, out)?;
-        }
-    }
-    Ok(())
-}
-
-/// 目录树快照：路径、类型、长度、修改时间与只读位。用于证明预演不修改任何内容。
-fn snapshot(root: &Path) -> io::Result<Vec<String>> {
-    let mut paths = Vec::new();
-    collect(root, &mut paths)?;
-    let mut lines = Vec::new();
-    for path in paths {
-        let meta = fs::symlink_metadata(&path)?;
-        let kind = if meta.file_type().is_symlink() {
-            "link"
-        } else if meta.is_dir() {
-            "dir"
-        } else {
-            "file"
-        };
-        let mtime = meta
-            .modified()?
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default();
-        lines.push(format!(
-            "{}|{kind}|{}|{}|{}",
-            path.display(),
-            meta.len(),
-            mtime.as_nanos(),
-            meta.permissions().readonly()
-        ));
-    }
-    lines.sort();
-    Ok(lines)
-}
-
-/// 构造典型沙箱：过期的 Cargo target 与 Node node_modules。
-fn build_expired_projects(sandbox: &Sandbox) -> io::Result<()> {
-    let rs = sandbox.projects().join("demo-rs");
-    fs::create_dir_all(rs.join("target/debug/deps"))?;
-    fs::write(rs.join("Cargo.toml"), "[package]\nname = \"demo\"\n")?;
-    File::create(rs.join("target/debug/.cargo-lock"))?;
-    fs::write(rs.join("target/debug/deps/lib.rlib"), b"rlib")?;
-
-    let js = sandbox.projects().join("demo-js");
-    fs::create_dir_all(js.join("node_modules/left-pad"))?;
-    fs::write(js.join("package.json"), "{\"name\":\"demo-js\"}")?;
-    fs::write(
-        js.join("node_modules/.package-lock.json"),
-        "{\"lockfileVersion\":3,\"packages\":{}}",
-    )?;
-    age_tree(&sandbox.projects(), 10)
-}
-
-/// 在独立 shell 中以 `flock -x` 持有锁文件，就绪后返回；丢弃即释放。
-struct HeldLock {
-    child: Child,
-}
-
-impl HeldLock {
-    fn acquire(path: &Path) -> io::Result<Self> {
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg("exec 9<>\"$1\"; flock -x 9 && echo READY && read _line")
-            .arg("sh")
-            .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("无法读取持锁进程输出"))?;
-        let mut line = String::new();
-        BufReader::new(stdout).read_line(&mut line)?;
-        if line.trim() != "READY" {
-            return Err(io::Error::other(format!("持锁进程未就绪: {line:?}")));
-        }
-        Ok(Self { child })
-    }
-}
-
-impl Drop for HeldLock {
-    fn drop(&mut self) {
-        if let Some(mut stdin) = self.child.stdin.take() {
-            let _ = stdin.write_all(b"\n");
-        }
-        let _ = self.child.wait();
-    }
-}
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[test]
 fn dry_run_lists_expired_candidates_and_changes_nothing() -> TestResult {
@@ -432,6 +229,7 @@ fn run_without_dry_run_is_not_wired_and_changes_nothing() -> TestResult {
 fn unwired_subcommands_fail_without_side_effects() -> TestResult {
     let sandbox = Sandbox::new()?;
     sandbox.write_config(&sandbox.default_config_body())?;
+    let before = snapshot(sandbox.root())?;
     for args in [
         vec!["daemon", "--dry-run"],
         vec!["history"],
@@ -441,6 +239,11 @@ fn unwired_subcommands_fail_without_side_effects() -> TestResult {
         assert_eq!(code(&output), 1, "{args:?}");
         assert!(text(&output).1.contains("尚未接通"), "{args:?}");
     }
+    assert_eq!(
+        snapshot(sandbox.root())?,
+        before,
+        "未接通命令不得产生任何文件或目录"
+    );
     Ok(())
 }
 
@@ -774,5 +577,195 @@ fn instance_lock_permission_denied_is_overall_failure_not_contention() -> TestRe
         !stderr.contains("WARN"),
         "权限拒绝不得误报为正常竞争: {stderr}"
     );
+    Ok(())
+}
+
+#[test]
+fn default_config_location_is_used_when_dash_c_is_absent() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let config_dir = sandbox.home().join(".config").join("dustoff");
+    fs::create_dir_all(&config_dir)?;
+    let body = sandbox
+        .default_config_body()
+        .replace("{root}", &sandbox.root().display().to_string());
+    fs::write(config_dir.join("config.toml"), body)?;
+    build_expired_projects(&sandbox)?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dustoff"))
+        .env("HOME", sandbox.home())
+        .env("XDG_CONFIG_HOME", sandbox.home().join(".config"))
+        .args(["run", "--dry-run"])
+        .current_dir(sandbox.root())
+        .output()?;
+    let (stdout, stderr) = text(&output);
+    assert_eq!(code(&output), 0, "stdout: {stdout}\nstderr: {stderr}");
+    let row = candidate_row(&stdout, "demo-rs/target").unwrap_or_default();
+    assert!(row.starts_with("可清理"), "默认位置的配置应生效: {stdout}");
+    Ok(())
+}
+
+#[test]
+fn relative_xdg_config_home_is_rejected_without_fallback() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let config_dir = sandbox.home().join(".config").join("dustoff");
+    fs::create_dir_all(&config_dir)?;
+    let body = sandbox
+        .default_config_body()
+        .replace("{root}", &sandbox.root().display().to_string());
+    fs::write(config_dir.join("config.toml"), body)?;
+    build_expired_projects(&sandbox)?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dustoff"))
+        .env("HOME", sandbox.home())
+        .env("XDG_CONFIG_HOME", "relative/conf")
+        .args(["run", "--dry-run"])
+        .current_dir(sandbox.root())
+        .output()?;
+    let (stdout, stderr) = text(&output);
+    assert_eq!(code(&output), 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("XDG_CONFIG_HOME"), "{stderr}");
+    assert!(
+        !stdout.contains("demo-rs"),
+        "不得回退到其他位置扫描: {stdout}"
+    );
+    Ok(())
+}
+
+/// 真实 cargo 构建进程。构建脚本就绪后阻塞，直到测试写入释放信号；丢弃时若仍在运行则终止。
+struct Building {
+    child: Child,
+}
+
+impl Drop for Building {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+const BUILD_RS: &str = r#"
+use std::{env, fs, path::Path, thread, time::{Duration, Instant}};
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let started = env::var_os("DUSTOFF_TEST_STARTED").unwrap_or_default();
+    let release = env::var_os("DUSTOFF_TEST_RELEASE").unwrap_or_default();
+    let _ = fs::write(&started, b"started");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !Path::new(&release).exists() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+"#;
+
+fn wait_for_marker(path: &Path, child: &mut Child) -> TestResult {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while !path.exists() {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("cargo build 提前退出: {status}").into());
+        }
+        if Instant::now() >= deadline {
+            return Err("等待构建脚本就绪超时".into());
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+#[test]
+fn real_cargo_build_holding_its_lock_is_reported_busy() -> TestResult {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let sandbox = Sandbox::new()?;
+    sandbox.write_config(&sandbox.default_config_body())?;
+    let live = sandbox.projects().join("live-rs");
+    fs::create_dir_all(live.join("src"))?;
+    fs::write(
+        live.join("Cargo.toml"),
+        "[package]\nname = \"live\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+    )?;
+    fs::write(live.join("src/lib.rs"), "")?;
+    fs::write(live.join("build.rs"), BUILD_RS)?;
+    let started = sandbox.root().join("started");
+    let release = sandbox.root().join("release");
+    let log = File::create(sandbox.root().join("cargo.log"))?;
+
+    let child = Command::new(&cargo)
+        .arg("build")
+        .current_dir(&live)
+        .env("CARGO_TARGET_DIR", live.join("target"))
+        .env("DUSTOFF_TEST_STARTED", &started)
+        .env("DUSTOFF_TEST_RELEASE", &release)
+        .stdout(Stdio::from(log.try_clone()?))
+        .stderr(Stdio::from(log))
+        .spawn()?;
+    let mut building = Building { child };
+    wait_for_marker(&started, &mut building.child)?;
+    age_tree(&sandbox.projects(), 10)?;
+    let before = snapshot(&sandbox.projects())?;
+
+    let output = sandbox.dry_run()?;
+    let (stdout, stderr) = text(&output);
+    assert_eq!(code(&output), 0, "stdout: {stdout}\nstderr: {stderr}");
+    let row = candidate_row(&stdout, "live-rs/target").unwrap_or_default();
+    assert!(row.starts_with("跳过(构建锁占用)"), "{stdout}");
+    assert_eq!(
+        snapshot(&sandbox.projects())?,
+        before,
+        "探测不得改写构建锁或产物"
+    );
+
+    fs::write(&release, b"")?;
+    let status = building.child.wait()?;
+    if !status.success() {
+        let log_text = fs::read_to_string(sandbox.root().join("cargo.log")).unwrap_or_default();
+        return Err(format!("cargo build 失败 {status}: {log_text}").into());
+    }
+    Ok(())
+}
+
+#[test]
+fn dry_run_continues_when_active_log_cannot_be_opened() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    sandbox.write_config(&sandbox.default_config_body())?;
+    build_expired_projects(&sandbox)?;
+    // 运行日志路径被目录占用：日志初始化失败只警告，预演结果不受影响，且不删除或替换该目录。
+    let blocked = sandbox.log_dir().join("dustoff.log");
+    fs::create_dir_all(&blocked)?;
+    let before = snapshot(&sandbox.projects())?;
+
+    let output = sandbox.dry_run()?;
+    let (stdout, stderr) = text(&output);
+    assert_eq!(code(&output), 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("运行日志不可用"), "{stderr}");
+    let row = candidate_row(&stdout, "demo-rs/target").unwrap_or_default();
+    assert!(row.starts_with("可清理"), "{stdout}");
+    assert_eq!(snapshot(&sandbox.projects())?, before);
+    assert!(blocked.is_dir(), "不得删除或替换被占用的日志路径");
+    Ok(())
+}
+
+#[test]
+fn unverifiable_home_identity_refuses_scan_root_admission() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    sandbox.write_config(&sandbox.default_config_body())?;
+    build_expired_projects(&sandbox)?;
+    // 主目录不存在时无法核验别名身份：必须整体拒绝，而不是跳过主目录比较后放行。
+    let missing_home = sandbox.root().join("no-such-home");
+    let before = snapshot(&sandbox.projects())?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dustoff"))
+        .env("HOME", &missing_home)
+        .env("XDG_CONFIG_HOME", missing_home.join(".config"))
+        .arg("-c")
+        .arg(sandbox.config())
+        .args(["run", "--dry-run"])
+        .current_dir(sandbox.root())
+        .output()?;
+    let (stdout, stderr) = text(&output);
+    assert_eq!(code(&output), 1, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("无法核验"), "{stderr}");
+    assert!(!stdout.contains("demo-rs"), "拒绝后不得进入扫描: {stdout}");
+    assert_eq!(snapshot(&sandbox.projects())?, before);
     Ok(())
 }

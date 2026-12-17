@@ -15,6 +15,7 @@
 - [ADR-ENG-011 运行日志与轮转（已取代）](topics/engineering.md#adr-eng-011)
 - [ADR-ENG-012 时间、错误与测试](topics/engineering.md#adr-eng-012)
 - [ADR-ENG-013 标准库管理运行日志写入与轮转](topics/engineering.md#adr-eng-013)
+- [ADR-ENG-014 保护依据按轮准备，配置快照保持不可变](topics/engineering.md#adr-eng-014)
 
 - [ADR-DISC-001 上游复用与自主识别](topics/discovery.md#adr-disc-001)
 - [ADR-DISC-002 继续发现嵌套项目](topics/discovery.md#adr-disc-002)
@@ -73,3 +74,8 @@
 - [ADR-SAFE-045 仅有计量缺口时历史查询返回成功](topics/safety.md#adr-safe-045)
 - [ADR-SAFE-046 初始化仅覆盖已核验的单链接配置文件](topics/safety.md#adr-safe-046)
 - [ADR-SAFE-047 删除结果未知时独立记账](topics/safety.md#adr-safe-047)
+- [ADR-SAFE-048 运行日志以归属清单管理轮转与清退](topics/safety.md#adr-safe-048)
+- [ADR-SAFE-049 独立扫描根按目录对象身份保护](topics/safety.md#adr-safe-049)
+- [ADR-SAFE-050 绑定挂载别名保护读取 mountinfo 辅助证明](topics/safety.md#adr-safe-050)
+- [ADR-SAFE-051 清单发布前核验对象连续性](topics/safety.md#adr-safe-051)
+- [ADR-SAFE-052 保护证据按强度全序合并，结果与顺序无关](topics/safety.md#adr-safe-052)

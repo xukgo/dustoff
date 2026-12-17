@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::config::Snapshot;
-use crate::discovery::{Candidate, is_excluded, read_entries};
+use crate::discovery::Candidate;
 use crate::platform::{self, FileIdentity, LockProbe};
-use crate::project::EntryKind;
+use crate::project::{EntryKind, read_entries};
+use crate::shield::{Cause, Guard};
 
 /// 活跃构建锁文件名（候选允许检查范围内的根部与子目录均探测）。
 pub const BUILD_LOCK_NAMES: [&str; 3] =
@@ -88,12 +89,33 @@ pub struct ProtectedSet {
 }
 
 impl ProtectedSet {
+    /// 固定运行文件清单加上日志目录中实际存在的轮转文件（按目录内容发现，不枚举编号）。
     pub fn build(snap: &Snapshot) -> Result<Self, String> {
         let mut set = Self::default();
-        for path in snap.protected_run_files() {
+        let mut candidates = snap.protected_run_files();
+        match fs::read_dir(&snap.log_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|err| {
+                        format!("无法枚举日志目录 {}: {err}", snap.log_dir.display())
+                    })?;
+                    if crate::runlog::is_run_file_name(&entry.file_name().to_string_lossy()) {
+                        candidates.push(entry.path());
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(format!(
+                    "无法枚举日志目录 {}: {err}",
+                    snap.log_dir.display()
+                ));
+            }
+        }
+        for path in candidates {
             match platform::symlink_meta_opt(&path) {
                 Ok(Some(meta)) if meta.is_file() => {
-                    let id = platform::identity(&meta)
+                    let id = platform::identity_at(&path)
                         .map_err(|err| format!("{}: {err}", path.display()))?;
                     set.ids.insert(id);
                 }
@@ -112,14 +134,15 @@ pub struct LinkAccounting {
     covered: HashMap<FileIdentity, LinkState>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LinkState {
     nlink: u64,
+    len: u64,
     covered: u64,
 }
 
-/// 暂存的链接计量更新：对象身份、链接数、已覆盖计数。
-type LinkUpdate = (FileIdentity, u64, u64);
+/// 暂存的链接计量更新：对象身份、链接数、长度与已覆盖计数。
+type LinkUpdate = (FileIdentity, LinkState);
 
 #[derive(Debug, Clone, Copy)]
 struct FileUse {
@@ -130,7 +153,7 @@ struct FileUse {
 
 /// 对全部候选顺序评估。顺序决定硬链接长度归属，故调用方应传入确定的顺序。
 pub fn evaluate_all(
-    snap: &Snapshot,
+    guard: &Guard,
     candidates: Vec<Candidate>,
     protected: &ProtectedSet,
     now: SystemTime,
@@ -139,7 +162,7 @@ pub fn evaluate_all(
     candidates
         .into_iter()
         .map(|candidate| {
-            let verdict = evaluate_one(snap, &candidate, protected, now, &mut accounting);
+            let verdict = evaluate_one(guard, &candidate, protected, now, &mut accounting);
             Outcome { candidate, verdict }
         })
         .collect()
@@ -159,7 +182,7 @@ pub fn resolve_threshold(snap: &Snapshot, candidate: &Candidate) -> Duration {
 }
 
 fn evaluate_one(
-    snap: &Snapshot,
+    guard: &Guard,
     candidate: &Candidate,
     protected: &ProtectedSet,
     now: SystemTime,
@@ -170,27 +193,38 @@ fn evaluate_one(
             reason: "审计路径无法无损表示为 Unicode，跳过该候选".into(),
         };
     }
-    if is_excluded(snap, &candidate.path) {
-        return skipped(SkipKind::Protected, "候选位于全局排除路径下");
+    let snap = guard.config();
+    match guard.protection(&candidate.path) {
+        Ok(Some(hit)) => {
+            let kind = if hit.cause == Cause::Marker {
+                SkipKind::Marker
+            } else {
+                SkipKind::Protected
+            };
+            return skipped(kind, format!("候选{}", hit.why));
+        }
+        Ok(None) => {}
+        Err(err) => return failed(format!("无法核验候选保护范围: {err}")),
     }
     let root_meta = match platform::symlink_meta_opt(&candidate.path) {
+        Ok(Some(meta)) if platform::unrecognized_reparse(&meta) => {
+            return failed("候选是无法识别的重解析点，无法核实边界");
+        }
         Ok(Some(meta)) if meta.is_dir() && !meta.file_type().is_symlink() => meta,
         Ok(_) => return skipped(SkipKind::Identity, "候选已不再是普通目录"),
         Err(err) => return failed(format!("无法读取候选元数据: {err}")),
     };
-    match platform::identity(&root_meta) {
+    match platform::identity_at(&candidate.path) {
         Ok(id) if id == candidate.path_id => {}
         Ok(_) => return skipped(SkipKind::Identity, "候选对象在发现后已被替换"),
         Err(err) => return failed(format!("无法核验候选身份: {err}")),
     }
-    match platform::symlink_meta_opt(&candidate.project_root)
-        .ok()
-        .flatten()
-        .and_then(|meta| platform::identity(&meta).ok())
-    {
-        Some(id) if id == candidate.project_id => {}
-        _ => return skipped(SkipKind::Identity, "项目根在发现后已被替换或无法核验"),
+    match identity_now(&candidate.project_root) {
+        Ok(Some(id)) if id == candidate.project_id => {}
+        Ok(_) => return skipped(SkipKind::Identity, "项目根在发现后已被替换"),
+        Err(reason) => return failed(format!("无法核验项目根身份: {reason}")),
     }
+
     let root_mtime = match root_meta.modified() {
         Ok(time) => time,
         Err(err) => return failed(format!("无法读取候选修改时间: {err}")),
@@ -200,7 +234,7 @@ fn evaluate_one(
         Err(err) => return failed(format!("无法核验候选挂载身份: {err}")),
     };
 
-    let mut walk = Walk::new(snap, &candidate.path, protected, root_mtime);
+    let mut walk = Walk::new(guard, &candidate.path, protected, root_mtime);
     if let Err(reason) = walk.visit(&candidate.path, mount) {
         return failed(reason);
     }
@@ -214,13 +248,10 @@ fn evaluate_one(
         );
     }
 
-    match platform::symlink_meta_opt(&candidate.path)
-        .ok()
-        .flatten()
-        .and_then(|meta| platform::identity(&meta).ok())
-    {
-        Some(id) if id == candidate.path_id => {}
-        _ => return skipped(SkipKind::Identity, "候选在评估过程中被替换"),
+    match identity_now(&candidate.path) {
+        Ok(Some(id)) if id == candidate.path_id => {}
+        Ok(_) => return skipped(SkipKind::Identity, "候选在评估过程中被替换"),
+        Err(reason) => return failed(format!("无法复核候选身份: {reason}")),
     }
 
     let latest = walk.mtimes.iter().copied().max().unwrap_or(root_mtime);
@@ -252,8 +283,8 @@ fn evaluate_one(
         Ok(staged) => staged,
         Err(reason) => return failed(reason),
     };
-    for (id, nlink, covered) in updates {
-        accounting.covered.insert(id, LinkState { nlink, covered });
+    for (id, state) in updates {
+        accounting.covered.insert(id, state);
     }
 
     Verdict::Eligible(Plan {
@@ -262,6 +293,23 @@ fn evaluate_one(
         estimated_bytes: bytes,
         preserved: walk.preserved.clone(),
     })
+}
+
+/// 当前对象身份：不存在返回 `None`；存在但无法核验返回错误（局部故障）。
+fn identity_now(path: &Path) -> Result<Option<FileIdentity>, String> {
+    let meta =
+        platform::symlink_meta_opt(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    match meta {
+        Some(meta) if meta.file_type().is_symlink() => Ok(None),
+        Some(meta) if platform::unrecognized_reparse(&meta) => Err(format!(
+            "{}: 无法识别的重解析点，无法核实身份",
+            path.display()
+        )),
+        Some(_) => platform::identity_at(path)
+            .map(Some)
+            .map_err(|err| format!("{}: {err}", path.display())),
+        None => Ok(None),
+    }
 }
 
 fn skipped(kind: SkipKind, reason: impl Into<String>) -> Verdict {
@@ -295,20 +343,31 @@ fn stage_links(
     let mut updates = Vec::with_capacity(groups.len());
     for (id, (nlink, len, count)) in groups {
         let previous = match accounting.covered.get(&id) {
-            Some(state) if state.nlink != nlink => {
-                return Err("同一文件对象在不同候选中的链接数不一致".into());
+            Some(state) if state.nlink != nlink || state.len != len => {
+                return Err("同一文件对象在不同候选中的链接数或长度不一致，拒绝计量".into());
             }
             Some(state) => state.covered,
             None => 0,
         };
-        let next = previous + count;
+        let next = previous
+            .checked_add(count)
+            .ok_or_else(|| "硬链接计数溢出".to_owned())?;
         if next > nlink {
             return Err("硬链接计数矛盾，拒绝计量".into());
         }
         if next == nlink {
-            bytes += len;
+            bytes = bytes
+                .checked_add(len)
+                .ok_or_else(|| "预计释放字节数溢出".to_owned())?;
         }
-        updates.push((id, nlink, next));
+        updates.push((
+            id,
+            LinkState {
+                nlink,
+                len,
+                covered: next,
+            },
+        ));
     }
     Ok((bytes, updates))
 }
@@ -319,7 +378,7 @@ struct PlanShape {
 
 /// 单候选的只读遍历状态。
 struct Walk<'a> {
-    snap: &'a Snapshot,
+    guard: &'a Guard<'a>,
     root: &'a Path,
     protected: &'a ProtectedSet,
     mtimes: Vec<SystemTime>,
@@ -333,13 +392,13 @@ struct Walk<'a> {
 
 impl<'a> Walk<'a> {
     fn new(
-        snap: &'a Snapshot,
+        guard: &'a Guard<'a>,
         root: &'a Path,
         protected: &'a ProtectedSet,
         root_mtime: SystemTime,
     ) -> Self {
         Self {
-            snap,
+            guard,
             root,
             protected,
             mtimes: vec![root_mtime],
@@ -357,7 +416,7 @@ impl<'a> Walk<'a> {
             read_entries(dir).map_err(|err| format!("读取目录失败 {}: {err}", dir.display()))?;
         if entries
             .iter()
-            .any(|entry| entry.name == OsStr::new(&self.snap.ignore_marker))
+            .any(|entry| self.guard.config().is_marker_name(&entry.name))
         {
             self.marker_hit = true;
             return Ok(());
@@ -367,13 +426,39 @@ impl<'a> Walk<'a> {
                 return Ok(());
             }
             let path = dir.join(&entry.name);
-            if is_excluded(self.snap, &path) {
-                self.preserved.push((path, "排除路径"));
-                continue;
+            match self
+                .guard
+                .protection_within_candidate(&path)
+                .map_err(|err| format!("无法核验保护范围 {}: {err}", path.display()))?
+            {
+                // 豁免标记经绑定挂载的另一入口传递：与候选内发现标记相同，整个候选免于清理。
+                Some(hit) if hit.cause == Cause::Marker => {
+                    self.marker_hit = true;
+                    return Ok(());
+                }
+                Some(_) => {
+                    self.preserved.push((path, "排除路径"));
+                    continue;
+                }
+                None => {}
             }
-            if self.snap.scan_roots.contains(&path) {
+            if entry.kind == EntryKind::Dir
+                && self
+                    .guard
+                    .is_scan_root(&path)
+                    .map_err(|err| format!("无法核验独立扫描根身份 {}: {err}", path.display()))?
+            {
                 self.preserved.push((path, "另一扫描根"));
                 continue;
+            }
+            let is_build_lock = BUILD_LOCK_NAMES
+                .iter()
+                .any(|name| entry.name == OsStr::new(name));
+            if is_build_lock && entry.kind != EntryKind::File {
+                return Err(format!(
+                    "构建锁对象不是普通文件，无法安全探测: {}",
+                    path.display()
+                ));
             }
             match entry.kind {
                 EntryKind::Dir => {
@@ -389,6 +474,14 @@ impl<'a> Walk<'a> {
                     self.visit(&path, child_mount)?;
                 }
                 EntryKind::Symlink => {
+                    // Windows 挂载点与 Junction 只保留入口：不进入、不计量、不作为叶子解除。
+                    let kind = platform::link_kind_at(&path)
+                        .map_err(|err| format!("无法识别链接类别 {}: {err}", path.display()))?;
+                    if kind == Some(platform::LinkKind::MountPoint) {
+                        self.preserved
+                            .push((path, "挂载点或 Junction 入口，保留且不计量"));
+                        continue;
+                    }
                     let meta = lstat(&path)?;
                     self.mtimes.push(modified(&meta, &path)?);
                     self.leaves += 1;
@@ -398,31 +491,28 @@ impl<'a> Walk<'a> {
                     if !meta.is_file() {
                         return Err(format!("读取期间类型发生变化: {}", path.display()));
                     }
-                    let id = platform::identity(&meta)
+                    let id = platform::identity_at(&path)
                         .map_err(|err| format!("无法核验文件身份 {}: {err}", path.display()))?;
+                    let nlink = platform::link_count_at(&path)
+                        .map_err(|err| format!("无法读取链接数 {}: {err}", path.display()))?;
+                    // 构建锁探测先于运行文件保护判定：受保护的同名文件仍可能是正在使用的构建锁。
+                    if is_build_lock {
+                        self.probe_build_lock(&path)?;
+                        if self.busy_lock.is_some() {
+                            return Ok(());
+                        }
+                    }
                     if self.protected.paths.contains(&path) || self.protected.ids.contains(&id) {
                         self.preserved.push((path, "运行文件保护"));
                         continue;
                     }
-                    let nlink = platform::link_count(&meta)
-                        .map_err(|err| format!("无法读取链接数 {}: {err}", path.display()))?;
-                    if BUILD_LOCK_NAMES
-                        .iter()
-                        .any(|name| entry.name == OsStr::new(name))
+                    // Windows 只读多硬链接文件：计划保留，不清除只读属性、不删除目录项（见 cleanup-safety 只读重试章节）。
+                    #[cfg(windows)]
                     {
-                        let mut options = OpenOptions::new();
-                        options.read(true);
-                        let file = platform::open_no_follow(&path, options)
-                            .map_err(|err| format!("无法打开构建锁 {}: {err}", path.display()))?;
-                        match platform::probe_exclusive(&file) {
-                            Ok(LockProbe::Free) => {}
-                            Ok(LockProbe::Busy) => {
-                                self.busy_lock = Some(path.clone());
-                                return Ok(());
-                            }
-                            Err(err) => {
-                                return Err(format!("构建锁探测失败 {}: {err}", path.display()));
-                            }
+                        if meta.permissions().readonly() && nlink > 1 {
+                            self.preserved
+                                .push((path, "Windows 只读多硬链接文件，计划保留"));
+                            continue;
                         }
                     }
                     self.mtimes.push(modified(&meta, &path)?);
@@ -442,6 +532,22 @@ impl<'a> Walk<'a> {
             }
         }
         Ok(())
+    }
+
+    /// 非阻塞探测构建锁。占用时记录对象；探测失败返回错误（局部故障，不等于占用）。
+    fn probe_build_lock(&mut self, path: &Path) -> Result<(), String> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        let file = platform::open_no_follow(path, options)
+            .map_err(|err| format!("无法打开构建锁 {}: {err}", path.display()))?;
+        match platform::probe_exclusive(&file) {
+            Ok(LockProbe::Free) => Ok(()),
+            Ok(LockProbe::Busy) => {
+                self.busy_lock = Some(path.to_path_buf());
+                Ok(())
+            }
+            Err(err) => Err(format!("构建锁探测失败 {}: {err}", path.display())),
+        }
     }
 
     /// 保留的祖先（含候选根）不可删除；其余目录与叶子项计入可删除项。
@@ -551,8 +657,8 @@ mod tests {
         let mut accounting = LinkAccounting::default();
         let (first, updates) = stage_links(&accounting, &[file])?;
         assert_eq!(first, 0, "只计划一个名称时不计入");
-        for (id, nlink, covered) in updates {
-            accounting.covered.insert(id, LinkState { nlink, covered });
+        for (id, state) in updates {
+            accounting.covered.insert(id, state);
         }
         let (second, _) = stage_links(&accounting, &[file])?;
         assert_eq!(second, 100, "补齐最后一个链接时计入一次");
@@ -575,5 +681,55 @@ mod tests {
             },
         ];
         assert!(stage_links(&LinkAccounting::default(), &files).is_err());
+    }
+
+    #[test]
+    fn length_change_across_candidates_is_rejected() -> Result<(), String> {
+        let id = FileIdentity { dev: 7, ino: 7 };
+        let mut accounting = LinkAccounting::default();
+        let (_, updates) = stage_links(
+            &accounting,
+            &[FileUse {
+                id,
+                nlink: 2,
+                len: 10,
+            }],
+        )?;
+        for (id, state) in updates {
+            accounting.covered.insert(id, state);
+        }
+        assert!(
+            stage_links(
+                &accounting,
+                &[FileUse {
+                    id,
+                    nlink: 2,
+                    len: 11
+                }]
+            )
+            .is_err(),
+            "长度变化须拒绝计量"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn byte_sum_overflow_is_rejected_instead_of_wrapping() {
+        let files = [
+            FileUse {
+                id: FileIdentity { dev: 1, ino: 1 },
+                nlink: 1,
+                len: u64::MAX,
+            },
+            FileUse {
+                id: FileIdentity { dev: 1, ino: 2 },
+                nlink: 1,
+                len: 1,
+            },
+        ];
+        assert!(
+            stage_links(&LinkAccounting::default(), &files).is_err(),
+            "字节累加溢出必须报错"
+        );
     }
 }

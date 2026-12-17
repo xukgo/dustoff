@@ -3,7 +3,6 @@
 //! 任何校验失败都不发布部分配置。显式 `--config` 读取失败不回退默认位置。
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -92,12 +91,14 @@ pub struct Snapshot {
     pub log_dir: PathBuf,
     pub history_path: PathBuf,
     pub log_max_bytes: u64,
+    /// 保留的已登记轮转文件数量（至少为 1）。
     pub log_max_files: usize,
     pub scan_roots: Vec<PathBuf>,
     pub exclude_paths: Vec<PathBuf>,
     pub default_idle: Duration,
     pub cooldown: Duration,
-    pub ignore_marker: String,
+    /// 生效的豁免标记名称：默认 `.noclean` 始终有效，自定义名称仅增加一个。
+    pub ignore_markers: Vec<String>,
     /// 键为内置类型规范键（小写，见 [`project::canonical_key`]）。
     pub type_overrides: BTreeMap<&'static str, Duration>,
     pub custom_rules: Vec<CustomRule>,
@@ -112,22 +113,95 @@ impl Snapshot {
         self.log_dir.join(LOG_LOCK_NAME)
     }
 
-    /// 本轮自动保护的运行文件：配置、两把锁、活动日志与轮转日志、历史文件。
+    /// 本轮自动保护的运行文件（固定清单）。轮转文件由调用方按目录内容补充，不在此枚举。
     pub fn protected_run_files(&self) -> Vec<PathBuf> {
-        let mut files = vec![
+        vec![
             self.config_path.clone(),
             self.instance_lock_path(),
             self.log_lock_path(),
             self.log_dir.join(crate::runlog::LOG_FILE_NAME),
+            self.log_dir.join(crate::manifest::FILE_NAME),
+            self.log_dir.join(crate::manifest::TMP_NAME),
             self.history_path.clone(),
+        ]
+    }
+
+    /// 活动日志不得与之共享对象的既有运行文件（配置、历史、两把锁）。
+    pub fn reserved_non_log_files(&self) -> Vec<PathBuf> {
+        vec![
+            self.config_path.clone(),
+            self.history_path.clone(),
+            self.instance_lock_path(),
+            self.log_lock_path(),
+        ]
+    }
+
+    /// 名称是否为生效的豁免标记。
+    /// 核验运行文件之间没有相互冲突（修复 L-02）。须在创建任何锁或日志文件之前调用。
+    ///
+    /// 每个路径同时取两类键：「父目录位置 + 末端名称」与「已存在对象身份（跟随链接后）」，
+    /// 因此经别名到达的日志目录与其中的运行文件仍能与历史路径等对照。
+    /// 配置、历史文件与单实例锁位于日志目录内且使用运行日志文件名（含未来轮转编号）时同样冲突。
+    /// 无法核实的位置（悬空链接、无法读取）视为冲突，拒绝预演。
+    pub fn check_run_file_conflicts(&self) -> Result<(), String> {
+        let log_dir_loc = dir_location(&self.log_dir)?;
+        let files: [(&str, PathBuf, bool); 8] = [
+            ("配置文件", self.config_path.clone(), false),
+            ("历史文件", self.history_path.clone(), false),
+            ("单实例锁", self.instance_lock_path(), false),
+            ("日志目录", self.log_dir.clone(), true),
+            ("日志目录锁", self.log_lock_path(), true),
+            (
+                "活动日志",
+                self.log_dir.join(crate::runlog::LOG_FILE_NAME),
+                true,
+            ),
+            (
+                "日志清单",
+                self.log_dir.join(crate::manifest::FILE_NAME),
+                true,
+            ),
+            (
+                "日志清单临时文件",
+                self.log_dir.join(crate::manifest::TMP_NAME),
+                true,
+            ),
         ];
-        for index in 1..=self.log_max_files {
-            files.push(
-                self.log_dir
-                    .join(format!("{}.{index}", crate::runlog::LOG_FILE_NAME)),
-            );
+        let mut seen: Vec<(&str, std::collections::HashSet<RunKey>)> = Vec::new();
+        for (label, path, managed) in files {
+            let keys = run_keys(&path)?;
+            // 非日志文件（含其末端链接逐跳指向的位置）落在日志目录内且使用运行日志文件名，
+            // 无论该编号是否已登记、是否已存在，都与现有或未来的轮转文件冲突。
+            let in_log_dir_with_run_name = |key: &RunKey| match key {
+                RunKey::Entry(loc, name) => {
+                    *loc == log_dir_loc
+                        && name.to_str().is_some_and(crate::runlog::is_run_file_name)
+                }
+                RunKey::Object(_) => false,
+            };
+            if !managed && keys.iter().any(in_log_dir_with_run_name) {
+                return Err(format!(
+                    "{label} {} 与运行日志或其轮转文件冲突",
+                    crate::display::show_path(&path)
+                ));
+            }
+            for (other, other_keys) in &seen {
+                if keys.intersection(other_keys).next().is_some() {
+                    return Err(format!(
+                        "{label} {} 与{other}指向同一对象或位置",
+                        crate::display::show_path(&path)
+                    ));
+                }
+            }
+            seen.push((label, keys));
         }
-        files
+        Ok(())
+    }
+
+    pub fn is_marker_name(&self, name: &std::ffi::OsStr) -> bool {
+        self.ignore_markers
+            .iter()
+            .any(|marker| name == std::ffi::OsStr::new(marker))
     }
 }
 
@@ -187,12 +261,22 @@ pub fn load(explicit: Option<&Path>) -> Result<Snapshot, ConfigError> {
         })?,
         None => default_config_path(home.as_deref())?,
     };
-    let text = fs::read_to_string(&config_path).map_err(|source| ConfigError::Read {
-        path: config_path.clone(),
-        source,
-    })?;
+    let text = read_config_text(&config_path)?;
     let data_dir = default_data_dir(home.as_deref())?;
     parse_snapshot(&text, config_path, home.as_deref(), data_dir)
+}
+
+/// 读取配置文本。非普通文件（如 FIFO）直接拒绝，不阻塞。
+fn read_config_text(path: &Path) -> Result<String, ConfigError> {
+    use std::io::Read;
+    let read_err = |source| ConfigError::Read {
+        path: path.to_path_buf(),
+        source,
+    };
+    let mut file = crate::platform::open_regular_read(path).map_err(read_err)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(read_err)?;
+    Ok(text)
 }
 
 /// 解析并校验配置文本，不访问文件系统。
@@ -227,10 +311,13 @@ pub fn parse_snapshot(
     if cooldown < MIN_COOLDOWN {
         return Err(invalid("safety_cooldown", "不得低于 1m"));
     }
-    let ignore_marker = raw
-        .ignore_marker
-        .unwrap_or_else(|| DEFAULT_IGNORE_MARKER.to_owned());
-    rules::validate_file_name(&ignore_marker).map_err(|reason| invalid("ignore_marker", reason))?;
+    let mut ignore_markers = vec![DEFAULT_IGNORE_MARKER.to_owned()];
+    if let Some(custom) = raw.ignore_marker {
+        rules::validate_file_name(&custom).map_err(|reason| invalid("ignore_marker", reason))?;
+        if custom != DEFAULT_IGNORE_MARKER {
+            ignore_markers.push(custom);
+        }
+    }
 
     let type_overrides = validate_overrides(raw.type_overrides.unwrap_or_default())?;
     let custom_rules = validate_rules(raw.custom_rules.unwrap_or_default())?;
@@ -240,6 +327,9 @@ pub fn parse_snapshot(
     if log_max_bytes_mb < 1 {
         return Err(invalid("logging.max_log_size_mb", "必须不小于 1"));
     }
+    let log_max_bytes = log_max_bytes_mb
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| invalid("logging.max_log_size_mb", "换算为字节后超出可表示范围"))?;
     let log_max_files = logging.max_log_files.unwrap_or(5);
     if log_max_files < 1 {
         return Err(invalid("logging.max_log_files", "必须不小于 1"));
@@ -268,15 +358,16 @@ pub fn parse_snapshot(
             "不得与运行锁文件指向同一路径",
         ));
     }
-    if history_path.parent() == Some(log_dir.as_path())
-        && history_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name == crate::runlog::LOG_FILE_NAME || is_rotated_name(name))
-    {
+    if history_path.parent() == Some(log_dir.as_path()) && is_log_file_name(&history_path) {
         return Err(invalid(
             "logging.history_file",
             "不得与运行日志或其轮转文件冲突",
+        ));
+    }
+    if config_path.parent() == Some(log_dir.as_path()) && is_log_file_name(&config_path) {
+        return Err(invalid(
+            "config",
+            "配置文件不得位于运行日志目录并使用运行日志文件名，仅管理已确认的 Dustoff 日志文件",
         ));
     }
 
@@ -285,22 +376,164 @@ pub fn parse_snapshot(
         data_dir,
         log_dir,
         history_path,
-        log_max_bytes: log_max_bytes_mb * 1024 * 1024,
+        log_max_bytes,
         log_max_files,
         scan_roots,
         exclude_paths,
         default_idle,
         cooldown,
-        ignore_marker,
+        ignore_markers,
         type_overrides,
         custom_rules,
     })
 }
 
-fn is_rotated_name(name: &str) -> bool {
-    name.strip_prefix(crate::runlog::LOG_FILE_NAME)
-        .and_then(|rest| rest.strip_prefix('.'))
-        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+/// 运行文件的位置：已存在目录按对象身份；缺失时为最深已存在祖先的身份加剩余分量。
+#[derive(PartialEq, Eq, Hash)]
+enum RunLoc {
+    Object(crate::platform::FileIdentity),
+    Pending(crate::platform::FileIdentity, Vec<std::ffi::OsString>),
+}
+
+/// 运行文件的冲突键：所在位置与末端名称，或已存在对象本身的身份。
+#[derive(PartialEq, Eq, Hash)]
+enum RunKey {
+    Object(crate::platform::FileIdentity),
+    Entry(RunLoc, std::ffi::OsString),
+}
+
+fn dir_location(dir: &Path) -> Result<RunLoc, String> {
+    let mut missing = Vec::new();
+    let mut current = dir;
+    loop {
+        match crate::platform::identity_resolved(current) {
+            Ok(id) => {
+                missing.reverse();
+                return Ok(if missing.is_empty() {
+                    RunLoc::Object(id)
+                } else {
+                    RunLoc::Pending(id, missing)
+                });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let dangling = crate::platform::symlink_meta_opt(current)
+                    .map_err(|err| {
+                        format!("无法核验 {}: {err}", crate::display::show_path(current))
+                    })?
+                    .is_some();
+                if dangling {
+                    return Err(format!(
+                        "{} 为悬空符号链接，无法核实位置",
+                        crate::display::show_path(current)
+                    ));
+                }
+                let (Some(name), Some(parent)) = (current.file_name(), current.parent()) else {
+                    return Err(format!(
+                        "{} 无法核验位置",
+                        crate::display::show_path(current)
+                    ));
+                };
+                missing.push(fold_name(name));
+                current = parent;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "无法核验 {}: {err}",
+                    crate::display::show_path(current)
+                ));
+            }
+        }
+    }
+}
+
+fn location_of(path: &Path) -> Result<(RunLoc, std::ffi::OsString), String> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(format!(
+            "{} 没有可核验的末端名称",
+            crate::display::show_path(path)
+        ));
+    };
+    Ok((dir_location(parent)?, fold_name(name)))
+}
+
+/// 末端符号链接最多解析的跳数，超过即无法核实（fail-closed）。
+const MAX_LEAF_HOPS: usize = 40;
+
+/// 路径的冲突键：路径本身及其末端符号链接逐跳所指位置的「父目录位置 + 名称」，
+/// 以及最终所指已存在对象的身份。末端链接不增加目标的链接数，因此必须按链接所指位置比较。
+/// 不枚举轮转编号：运行日志文件名模式在 [`Snapshot::check_run_file_conflicts`] 中按位置整体判定。
+fn run_keys(path: &Path) -> Result<std::collections::HashSet<RunKey>, String> {
+    let shown = |path: &Path| crate::display::show_path(path);
+    let mut keys = std::collections::HashSet::new();
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_LEAF_HOPS {
+        let (parent, name) = location_of(&current)?;
+        keys.insert(RunKey::Entry(parent, name));
+        let is_link = crate::platform::symlink_meta_opt(&current)
+            .map_err(|err| format!("无法核验 {}: {err}", shown(&current)))?
+            .is_some_and(|meta| meta.file_type().is_symlink());
+        if !is_link {
+            return finish_keys(path, keys);
+        }
+        let target = std::fs::read_link(&current)
+            .map_err(|err| format!("无法读取链接 {}: {err}", shown(&current)))?;
+        current = match (target.is_absolute(), current.parent()) {
+            (true, _) => target,
+            (false, Some(parent)) => parent.join(target),
+            (false, None) => return Err(format!("{} 无法解析链接位置", shown(&current))),
+        };
+    }
+    Err(format!("{} 的符号链接层级过深，无法核实位置", shown(path)))
+}
+
+/// 补充最终所指已存在对象的身份；悬空链接无法核实，按冲突处理。
+fn finish_keys(
+    path: &Path,
+    mut keys: std::collections::HashSet<RunKey>,
+) -> Result<std::collections::HashSet<RunKey>, String> {
+    match crate::platform::identity_resolved(path) {
+        Ok(id) => {
+            keys.insert(RunKey::Object(id));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let dangling = crate::platform::symlink_meta_opt(path)
+                .map_err(|err| format!("无法核验 {}: {err}", crate::display::show_path(path)))?
+                .is_some();
+            if dangling {
+                return Err(format!(
+                    "{} 为悬空符号链接，无法核实位置",
+                    crate::display::show_path(path)
+                ));
+            }
+        }
+        Err(err) => {
+            return Err(format!(
+                "无法核验 {}: {err}",
+                crate::display::show_path(path)
+            ));
+        }
+    }
+    Ok(keys)
+}
+
+/// 名称比较键：Windows 文件名不区分大小写，折叠为小写后比较；其他平台精确比较。
+fn fold_name(name: &std::ffi::OsStr) -> std::ffi::OsString {
+    fold_name_with(name, cfg!(windows))
+}
+
+fn fold_name_with(name: &std::ffi::OsStr, case_insensitive: bool) -> std::ffi::OsString {
+    if case_insensitive {
+        std::ffi::OsString::from(name.to_string_lossy().to_lowercase())
+    } else {
+        name.to_os_string()
+    }
+}
+
+/// 路径名是否为运行日志文件名（`dustoff.log` 或 `dustoff.log.<N>`）。
+fn is_log_file_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(crate::runlog::is_run_file_name)
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
@@ -313,6 +546,10 @@ fn parse_duration_field(field: &str, raw: &str) -> Result<Duration, ConfigError>
 
 /// 展开开头独立的 `~` 并要求结果为当前平台绝对路径；返回词法规范化后的路径。
 fn expand_path(field: &str, raw: &str, home: Option<&Path>) -> Result<PathBuf, ConfigError> {
+    // `..` 与符号链接组合时词法消解会改变内核语义，因此业务路径直接拒绝。
+    if raw.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(invalid(field, "不支持 .. 分量，请写出规范的绝对路径"));
+    }
     let rest = if raw == "~" {
         Some("")
     } else {
@@ -488,8 +725,7 @@ mod tests {
         assert_eq!(snap.scan_roots, vec![home().join("Projects")]);
         assert_eq!(snap.default_idle, Duration::from_secs(72 * 3600));
         assert_eq!(snap.cooldown, Duration::from_secs(600));
-        assert_eq!(snap.ignore_marker, ".noclean");
-        assert_eq!(snap.log_max_files, 5);
+        assert_eq!(snap.ignore_markers, vec![".noclean".to_owned()]);
         assert_eq!(snap.log_max_bytes, 10 * 1024 * 1024);
         assert_eq!(
             snap.history_path,
@@ -624,6 +860,41 @@ mod tests {
     }
 
     #[test]
+    fn max_log_files_defaults_to_five_and_must_be_at_least_one() {
+        let count = |text: &str| parse(text).map(|snap| snap.log_max_files).ok();
+        assert_eq!(count("scan_roots = [\"/d\"]"), Some(5));
+        assert_eq!(
+            count("scan_roots = [\"/d\"]\n[logging]\nmax_log_files = 1"),
+            Some(1)
+        );
+        assert_eq!(
+            count("scan_roots = [\"/d\"]\n[logging]\nmax_log_files = 0"),
+            None
+        );
+        assert_eq!(
+            count("scan_roots = [\"/d\"]\n[logging]\nmax_log_files = -1"),
+            None
+        );
+    }
+
+    #[test]
+    fn max_log_files_range_is_exactly_the_usize_range() {
+        let with =
+            |value: String| format!("scan_roots = [\"/d\"]\n[logging]\nmax_log_files = {value}");
+        let count = |text: String| parse(&text).map(|snap| snap.log_max_files).ok();
+        assert_eq!(count(with(usize::MAX.to_string())), Some(usize::MAX));
+        assert_eq!(count(with((usize::MAX as u128 + 1).to_string())), None);
+    }
+
+    #[test]
+    fn history_named_like_manifest_or_its_temp_is_rejected() {
+        let text = "scan_roots = [\"/d\"]\n[logging]\nlog_dir = \"/logs\"\nhistory_file = \"/logs/dustoff-log-manifest.json\"";
+        assert!(parse(text).is_err(), "历史文件不得与清单同名");
+        let text = "scan_roots = [\"/d\"]\n[logging]\nlog_dir = \"/logs\"\nhistory_file = \"/logs/dustoff-log-manifest.json.tmp\"";
+        assert!(parse(text).is_err(), "历史文件不得与清单临时文件同名");
+    }
+
+    #[test]
     fn overflowing_duration_is_rejected() {
         assert!(
             parse("scan_roots = [\"/d\"]\ndefault_idle_time = \"99999999999999999999y\"").is_err()
@@ -633,5 +904,38 @@ mod tests {
     #[test]
     fn normalize_resolves_dots_and_trailing_separators() {
         assert_eq!(normalize(Path::new("/a/./b/../c/")), PathBuf::from("/a/c"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_leaf_link_to_a_run_log_object_is_a_conflict() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let logs = dir.path().join("logs");
+        std::fs::create_dir_all(&logs)?;
+        std::fs::write(logs.join("dustoff.log.1"), b"x")?;
+        let config = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(logs.join("dustoff.log.1"), &config)?;
+        let text = format!(
+            "scan_roots = [\"/d\"]\n[logging]\nlog_dir = \"{}\"",
+            logs.display()
+        );
+        let snap = parse_snapshot(&text, config, Some(&home()), dir.path().join("data"))?;
+        let reason = snap.check_run_file_conflicts().err().unwrap_or_default();
+        assert!(reason.contains("冲突"), "{reason}");
+        Ok(())
+    }
+
+    #[test]
+    fn windows_names_compare_case_insensitively_and_unix_names_exactly() {
+        let upper = std::ffi::OsStr::new("DUSTOFF.LOG.1");
+        assert_eq!(
+            fold_name_with(upper, true),
+            std::ffi::OsString::from("dustoff.log.1")
+        );
+        assert_eq!(
+            fold_name_with(upper, false),
+            std::ffi::OsString::from("DUSTOFF.LOG.1")
+        );
     }
 }

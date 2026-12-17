@@ -1,7 +1,7 @@
 # Dustoff 协作入口
 
 Dustoff 是 Rust 编写的 Linux / Windows 构建产物定时清理工具，按平台交付单一可执行文件，涉及不可撤销的永久删除。
-**当前授权范围（2026-12-16）**：维护者已授权实施 **P0～P3**（产品源码、Rust 工程与构建配置、测试、必要工程配置与实施进度文档），目标为 `run --dry-run` 完整流程。以下仍需另行授权：P4～P6（历史、真实删除、调度与发布）、真实永久删除能力、产物只读属性修改能力、`git commit` / `git push`、组织级工程规范仓库修改、真实用户目录操作。新增或替换重要 Rust 库仍须先征得授权。
+**当前授权范围（2026-12-16）**：维护者已授权实施 **P0～P3**（产品源码、Rust 工程与构建配置、测试、必要工程配置与实施进度文档），目标为 `run --dry-run` 完整流程。以下仍需另行授权：P4～P6（历史、真实删除、调度与发布）、真实永久删除能力、产物只读属性修改能力、`git commit` / `git push`、组织级工程规范仓库修改、真实用户目录操作。新增或替换重要 Rust 库仍须先征得授权。 第一轮专项修复补充：维护者已批准 Windows 只读观察所需的 `windows-sys`（仅身份、链接数与重解析点只读查询，见 [Windows 只读观察依赖与交叉检查](docs/engineering/build-and-release.md#windows-只读观察依赖与交叉检查)）；未授权真实删除、属性修改或 P4 及以上能力。 R01 设计修订（2026-12-16，维护者选择方案 B）：授权实现 Dustoff 自有运行日志的归属清单与轮转清退，仅限清单可证明归属的日志文件（见 [运行日志归属与轮转](docs/design/observability.md#运行日志归属与轮转)）；仍不授权删除构建产物、修改属性或 P4 及以上能力。 第三轮专项修复补充（2026-12-16）：维护者确认归属清单 v2 与 128 bit 归属令牌，并确认复用既有直接依赖的特性提供随机源——`rustix` 的 `rand`（Linux `getrandom`）与 `windows-sys` 的 `Win32_Security_Cryptography`（仅 `BCryptGenRandom`），不新增 crate，不扩大 Windows API 的其他使用范围（见 [依赖与特性](docs/engineering/build-and-release.md#依赖与特性)）；不实现版本 1 清单自动迁移。
 
 ## 按任务阅读
 
@@ -18,6 +18,7 @@ Dustoff 是 Rust 编写的 Linux / Windows 构建产物定时清理工具，按�
 | Windows 只读重试与硬链接 | [保留及重试](docs/design/cleanup-safety.md#windows-只读重试与硬链接)和[验收](docs/design/verification.md#windows-只读重试与硬链接) |
 | 跨轮换盘与路径复用 | [路径授权](docs/design/discovery.md#跨轮扫描根授权)、[风险提示](docs/design/requirements.md#本地文件系统信任边界)和[验收](docs/design/verification.md#跨轮扫描根授权) |
 | 跨挂载发现与独立扫描根 | [入口授权](docs/design/discovery.md#发现阶段的挂载边界)和[验收](docs/design/verification.md#发现阶段的挂载边界) |
+| 绑定挂载别名与保护范围传递 | [别名保护](docs/design/discovery.md#绑定挂载别名保护)、[保护范围的传递](docs/design/discovery.md#保护范围的传递)、[保护证据的合并](docs/design/discovery.md#保护证据的合并与归属)和[验收](docs/design/verification.md#第五轮修复验收表) |
 | Windows 内部 Junction | [入口保留与复核](docs/design/cleanup-safety.md#windows-内部-junction)和[验收](docs/design/verification.md#windows-内部-junction) |
 | 产物内部挂载点 | [保留与复核](docs/design/cleanup-safety.md#候选内的挂载边界)、[平台验证](docs/design/architecture.md#平台安全与依赖选型)和[验收](docs/design/verification.md#挂载边界与选择性清理) |
 | 配置路径与多扫描根 | [解析规则](docs/design/api-contract.md#路径解析与配置快照)、[扫描根准入](docs/design/api-contract.md#扫描根准入)、[全局排除](docs/design/discovery.md#扫描根与全局排除)和[验收](docs/design/verification.md#路径解析与全局排除) |
