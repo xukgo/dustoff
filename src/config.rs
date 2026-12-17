@@ -101,6 +101,7 @@ pub struct Snapshot {
     pub log_max_files: usize,
     pub scan_roots: Vec<PathBuf>,
     pub exclude_paths: Vec<PathBuf>,
+    pub check_interval: Duration,
     pub default_idle: Duration,
     pub cooldown: Duration,
     /// 生效的豁免标记名称：默认 `.noclean` 始终有效，自定义名称仅增加一个。
@@ -108,6 +109,8 @@ pub struct Snapshot {
     /// 键为内置类型规范键（小写，见 [`project::canonical_key`]）。
     pub type_overrides: BTreeMap<&'static str, Duration>,
     pub custom_rules: Vec<CustomRule>,
+    /// 通过本轮校验的配置原文完整字节，供 daemon 首次修改前逐字节复核。
+    pub raw_bytes: Vec<u8>,
 }
 
 impl Snapshot {
@@ -257,13 +260,31 @@ pub fn default_data_dir(home: Option<&Path>) -> Result<PathBuf, ConfigError> {
     }
 }
 
+/// 解析并固定配置路径（`explicit` 相对路径以启动工作目录解析，不回退默认位置）。
+pub fn resolve_config_path(explicit: Option<&Path>) -> Result<PathBuf, ConfigError> {
+    let home = std::env::home_dir();
+    config_path(explicit, home.as_deref())
+}
+
+/// 读取并校验已固定路径的配置（供 daemon 首次与唤醒重载使用）。
+pub fn load_fixed(config_path: &Path) -> Result<Snapshot, ConfigError> {
+    let home = std::env::home_dir();
+    let bytes = read_raw_bytes(config_path).map_err(|source| ConfigError::Read {
+        path: config_path.to_path_buf(),
+        source,
+    })?;
+    let text = String::from_utf8(bytes).map_err(|err| ConfigError::Read {
+        path: config_path.to_path_buf(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
+    })?;
+    let data_dir = default_data_dir(home.as_deref())?;
+    parse_snapshot(&text, config_path.to_path_buf(), home.as_deref(), data_dir)
+}
+
 /// 读取并校验配置。`explicit` 为命令行 `--config`，存在时不回退默认位置。
 pub fn load(explicit: Option<&Path>) -> Result<Snapshot, ConfigError> {
-    let home = std::env::home_dir();
-    let config_path = config_path(explicit, home.as_deref())?;
-    let text = read_config_text(&config_path)?;
-    let data_dir = default_data_dir(home.as_deref())?;
-    parse_snapshot(&text, config_path, home.as_deref(), data_dir)
+    let config_path = resolve_config_path(explicit)?;
+    load_fixed(&config_path)
 }
 
 fn config_path(explicit: Option<&Path>, home: Option<&Path>) -> Result<PathBuf, ConfigError> {
@@ -304,17 +325,13 @@ pub fn init(explicit: Option<&Path>, force: bool) -> Result<PathBuf, ConfigError
     Ok(path)
 }
 
-/// 读取配置文本。非普通文件（如 FIFO）直接拒绝，不阻塞。
-fn read_config_text(path: &Path) -> Result<String, ConfigError> {
+/// 读取配置完整原始字节。非普通文件（如 FIFO）直接拒绝，不阻塞。
+pub fn read_raw_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
-    let read_err = |source| ConfigError::Read {
-        path: path.to_path_buf(),
-        source,
-    };
-    let mut file = crate::platform::open_regular_read(path).map_err(read_err)?;
-    let mut text = String::new();
-    file.read_to_string(&mut text).map_err(read_err)?;
-    Ok(text)
+    let mut file = crate::platform::open_regular_read(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 /// 解析并校验配置文本，不访问文件系统。
@@ -418,11 +435,13 @@ pub fn parse_snapshot(
         log_max_files,
         scan_roots,
         exclude_paths,
+        check_interval,
         default_idle,
         cooldown,
         ignore_markers,
         type_overrides,
         custom_rules,
+        raw_bytes: text.as_bytes().to_vec(),
     })
 }
 
@@ -983,5 +1002,20 @@ mod tests {
             fold_name_with(upper, false),
             std::ffi::OsString::from("DUSTOFF.LOG.1")
         );
+    }
+
+    #[test]
+    fn check_interval_and_raw_bytes_are_preserved_in_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let cfg = dir.path().join("cfg.toml");
+        let sample = if cfg!(windows) { "D:/d" } else { "/d" };
+        let body =
+            format!("scan_roots = [\"{sample}\"]\ncheck_interval = \"30m\"\n# keep comment\n");
+        std::fs::write(&cfg, &body)?;
+        let snap = load_fixed(&cfg)?;
+        assert_eq!(snap.check_interval, Duration::from_secs(30 * 60));
+        assert_eq!(snap.raw_bytes, body.as_bytes());
+        Ok(())
     }
 }

@@ -230,19 +230,19 @@ fn run_deletes_expired_candidates_and_records_history() -> TestResult {
 }
 
 #[test]
-fn unwired_subcommands_fail_without_side_effects() -> TestResult {
+fn daemon_rejects_invalid_or_empty_config_on_startup_without_side_effects() -> TestResult {
     let sandbox = Sandbox::new()?;
-    sandbox.write_config(&sandbox.default_config_body())?;
+    sandbox.write_config("scan_roots = []\n[logging]\nlog_dir = \"{root}/logs\"\n")?;
     let before = snapshot(sandbox.root())?;
     for args in [vec!["daemon", "--dry-run"], vec!["daemon"]] {
         let output = sandbox.dustoff(&args)?;
-        assert_eq!(code(&output), 1, "{args:?}");
-        assert!(text(&output).1.contains("尚未接通"), "{args:?}");
+        assert_eq!(code(&output), 1, "{args:?}: {}", text(&output).1);
+        assert!(text(&output).1.contains("ERROR"), "{args:?}");
     }
     assert_eq!(
         snapshot(sandbox.root())?,
         before,
-        "未接通命令不得产生任何文件或目录"
+        "启动校验失败的 daemon 不得产生任何锁或日志文件"
     );
     Ok(())
 }

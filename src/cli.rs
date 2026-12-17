@@ -26,15 +26,15 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// 单次扫描与评估（当前仅接通 --dry-run）
+    /// 单次扫描与清理（可用 --dry-run 只预演）
     Run {
         /// 只预演：展示将清理的候选，不删除、不写历史
         #[arg(long)]
         dry_run: bool,
     },
-    /// 常驻定时循环（尚未接通）
+    /// 常驻定时循环调度（支持 --dry-run 只预演）
     Daemon {
-        /// 只预演模式（尚未接通）
+        /// 只预演模式：按调度循环预演，不删除、不写历史
         #[arg(long)]
         dry_run: bool,
     },

@@ -19,6 +19,7 @@ mod rules;
 mod runlog;
 mod runner;
 mod shield;
+mod signals;
 #[cfg(all(test, target_os = "linux"))]
 mod testkit;
 

@@ -1,25 +1,25 @@
-//! 命令分发与单轮编排。
+//! 命令分发与单轮/daemon 编排。
 //!
-//! 开放 `run`（含 `--dry-run`）、`init` 和只读 `history`。`daemon` 调度仍未接通。
 //! 锁顺序：单实例锁 → 日志目录锁 → 真实模式的历史文件排他锁。释放按逆序进行。
 
 mod audit;
 
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::cli::{Cli, Command};
-use crate::config::{self, INSTANCE_LOCK_NAME, LOG_LOCK_NAME};
+use crate::config::{self, INSTANCE_LOCK_NAME, LOG_LOCK_NAME, Snapshot};
 use crate::discovery::{self, IssueKind, Source as DiscoverySource};
 use crate::display;
 use crate::evaluate::{self, Outcome, ProtectedSet, SkipKind, Verdict};
-use crate::execute::{self, ExecOutcome};
+use crate::execute::{self, BeforeModifyStop, ExecOutcome};
 use crate::history::{self, Status};
 use crate::lock::{self, Acquire};
 use crate::mounts::{self, MountView};
 use crate::report;
-use crate::runlog::{self, RunLog};
+use crate::runlog::{self, ActiveLogSlot, RunLog};
 use crate::shield::{AdmitError, Admitted};
+use crate::signals::SignalWatcher;
 
 /// 成功完成，或仅有正常跳过/无候选。
 pub const EXIT_OK: u8 = 0;
@@ -35,7 +35,7 @@ pub fn dispatch(cli: Cli) -> u8 {
     match cli.command {
         Command::Run { dry_run: true } => run_dry(config, cli.verbose),
         Command::Run { dry_run: false } => run_real(config, cli.verbose),
-        Command::Daemon { .. } => not_wired("daemon", "P6"),
+        Command::Daemon { dry_run } => run_daemon(config, dry_run, cli.verbose),
         Command::History { limit, all, json } => {
             history(config, if all { usize::MAX } else { limit }, json)
                 .unwrap_or_else(command_error)
@@ -75,42 +75,54 @@ fn history(
     }
 }
 
-fn not_wired(command: &str, phase: &str) -> u8 {
-    eprintln!(
-        "ERROR {command} 尚未接通（计划阶段 {}），本次未执行任何操作。",
-        display::escape_control(phase)
-    );
-    EXIT_OVERALL
+enum LogSink<'a> {
+    InstallOnce { verbose: bool },
+    Slot(&'a ActiveLogSlot),
 }
 
-/// 单次预演：取锁 → 日志 → 保护集合 → 发现 → 评估 → 报告。
-fn run_dry(config_path: Option<&Path>, verbose: bool) -> u8 {
-    let snap = match config::load(config_path) {
-        Ok(snap) => snap,
-        Err(err) => {
-            eprintln!("ERROR {}", display::escape_control(&err.to_string()));
-            return EXIT_OVERALL;
+struct SlotClear<'a>(Option<&'a ActiveLogSlot>);
+
+impl Drop for SlotClear<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            slot.set(None);
         }
-    };
-    // 配置准入：排除边界与扫描根在任何副作用之前核验，失败是整体失败。通过后的 `Admitted` 只能经挂载快照得到可用的保护依据。
-    let admitted = match Admitted::admit(&snap) {
-        Ok(admitted) => admitted,
+    }
+}
+
+fn admit_snapshot<'a>(snap: &'a Snapshot, mode_label: &str) -> Result<Admitted<'a>, u8> {
+    match Admitted::admit(snap) {
+        Ok(admitted) => Ok(admitted),
         Err(AdmitError::Boundary(reason)) => {
             eprintln!(
-                "ERROR 无法建立排除边界，拒绝预演: {}",
+                "ERROR 无法建立排除边界，拒绝{mode_label}: {}",
                 display::escape_control(&reason)
             );
-            return EXIT_OVERALL;
+            Err(EXIT_OVERALL)
         }
         Err(AdmitError::ScanRoot(reason)) => {
             eprintln!(
                 "ERROR 配置无效 [scan_roots]: {}",
                 display::escape_control(&reason)
             );
-            return EXIT_OVERALL;
+            Err(EXIT_OVERALL)
         }
-    };
+    }
+}
 
+fn run_dry(config_path: Option<&Path>, verbose: bool) -> u8 {
+    let snap = match config::load(config_path) {
+        Ok(snap) => snap,
+        Err(err) => return command_error(err),
+    };
+    let Ok(admitted) = admit_snapshot(&snap, "预演") else {
+        return EXIT_OVERALL;
+    };
+    run_dry_with(&snap, admitted, LogSink::InstallOnce { verbose })
+}
+
+/// 单次预演执行体（由 `run --dry-run` 与 `daemon --dry-run` 共用）：取锁 → 日志 → 保护集合 → 发现 → 评估 → 报告。
+fn run_dry_with(snap: &Snapshot, admitted: Admitted<'_>, log_sink: LogSink<'_>) -> u8 {
     // 副作用之前核验运行文件位置（修复 L-02）：冲突时不创建任何锁或日志文件。
     if let Err(reason) = snap.check_run_file_conflicts() {
         eprintln!(
@@ -165,11 +177,20 @@ fn run_dry(config_path: Option<&Path>, verbose: bool) -> u8 {
             None
         }
     };
-    if runlog::install(runlog.as_ref(), verbose).is_err() {
-        eprintln!("WARN 诊断订阅者已存在，本次运行日志输出可能不完整。");
-    }
+    let _slot_clear = match log_sink {
+        LogSink::InstallOnce { verbose } => {
+            if runlog::install(runlog.as_ref(), verbose).is_err() {
+                eprintln!("WARN 诊断订阅者已存在，本次运行日志输出可能不完整。");
+            }
+            SlotClear(None)
+        }
+        LogSink::Slot(slot) => {
+            slot.set(runlog.clone());
+            SlotClear(Some(slot))
+        }
+    };
 
-    let protected = match ProtectedSet::build(&snap) {
+    let protected = match ProtectedSet::build(snap) {
         Ok(set) => set,
         Err(reason) => {
             eprintln!(
@@ -196,6 +217,8 @@ fn run_dry(config_path: Option<&Path>, verbose: bool) -> u8 {
             display::escape_control(&reason.to_string())
         );
     }
+    drop(_slot_clear);
+    drop(runlog);
     drop(log_lock);
     drop(instance_lock);
     round.code
@@ -269,25 +292,41 @@ fn run_real(config_path: Option<&Path>, verbose: bool) -> u8 {
         Ok(snap) => snap,
         Err(err) => return command_error(err),
     };
-    let admitted = match Admitted::admit(&snap) {
-        Ok(admitted) => admitted,
-        Err(AdmitError::Boundary(reason)) => {
-            eprintln!(
-                "ERROR 无法建立排除边界，拒绝清理: {}",
-                display::escape_control(&reason)
-            );
-            return EXIT_OVERALL;
-        }
-        Err(AdmitError::ScanRoot(reason)) => {
-            eprintln!(
-                "ERROR 配置无效 [scan_roots]: {}",
-                display::escape_control(&reason)
-            );
-            return EXIT_OVERALL;
-        }
+    let Ok(admitted) = admit_snapshot(&snap, "清理") else {
+        return EXIT_OVERALL;
     };
+    run_real_with(
+        &snap,
+        admitted,
+        LogSink::InstallOnce { verbose },
+        &|| false,
+        false,
+    )
+}
 
-    let mut round = match audit::Round::open(&snap) {
+fn verify_daemon_config_bytes(snap: &Snapshot) -> Result<(), BeforeModifyStop> {
+    match config::read_raw_bytes(&snap.config_path) {
+        Ok(bytes) if bytes == snap.raw_bytes => Ok(()),
+        Ok(_) => Err(BeforeModifyStop::ConfigChanged(format!(
+            "配置 {} 在本轮期间内容发生变化，放弃当前及后续候选",
+            display::show_path(&snap.config_path)
+        ))),
+        Err(err) => Err(BeforeModifyStop::ConfigUnreadable(format!(
+            "轮次内配置 {} 不可读或已丢失（{}），按全局授权不明停止本轮后续删除",
+            display::show_path(&snap.config_path),
+            err
+        ))),
+    }
+}
+
+fn run_real_with(
+    snap: &Snapshot,
+    admitted: Admitted<'_>,
+    log_sink: LogSink<'_>,
+    quit: &dyn Fn() -> bool,
+    check_config: bool,
+) -> u8 {
+    let mut round = match audit::Round::open(snap) {
         Ok(round) => round,
         Err(audit::Error::Busy(which)) => {
             eprintln!("WARN {which}正忙，本轮跳过。");
@@ -295,11 +334,20 @@ fn run_real(config_path: Option<&Path>, verbose: bool) -> u8 {
         }
         Err(err) => return command_error(err),
     };
-    if runlog::install(Some(round.log()), verbose).is_err() {
-        eprintln!("WARN 诊断订阅者已存在，本次运行日志输出可能不完整。");
-    }
+    let slot_clear = match log_sink {
+        LogSink::InstallOnce { verbose } => {
+            if runlog::install(Some(round.log()), verbose).is_err() {
+                eprintln!("WARN 诊断订阅者已存在，本次运行日志输出可能不完整。");
+            }
+            SlotClear(None)
+        }
+        LogSink::Slot(slot) => {
+            slot.set(Some(round.log().clone()));
+            SlotClear(Some(slot))
+        }
+    };
 
-    let protected = match ProtectedSet::build(&snap) {
+    let protected = match ProtectedSet::build(snap) {
         Ok(set) => set,
         Err(reason) => {
             tracing::error!(
@@ -338,6 +386,10 @@ fn run_real(config_path: Option<&Path>, verbose: bool) -> u8 {
     };
 
     for outcome in outcomes {
+        if quit() {
+            tracing::info!("收到退出请求，本轮停止启动后续清理候选");
+            break;
+        }
         let shown = display::show_path(&outcome.candidate.path);
         match outcome.verdict {
             Verdict::Failed { reason } => {
@@ -397,6 +449,15 @@ fn run_real(config_path: Option<&Path>, verbose: bool) -> u8 {
                     source: history_source(outcome.candidate.source),
                     idle: initial_plan.idle,
                 };
+                let before_first_modify = || -> Result<(), BeforeModifyStop> {
+                    if quit() {
+                        return Err(BeforeModifyStop::Shutdown);
+                    }
+                    if check_config {
+                        verify_daemon_config_bytes(snap)?;
+                    }
+                    Ok(())
+                };
                 let step = round.run_candidate(&mut subject, |log_ok| {
                     match evaluate::prepare_execution(
                         &guard,
@@ -405,7 +466,12 @@ fn run_real(config_path: Option<&Path>, verbose: bool) -> u8 {
                         SystemTime::now(),
                     ) {
                         evaluate::ExecutionPrep::Ready(exec_plan) => (
-                            execute::execute_plan(&guard, &exec_plan, log_ok),
+                            execute::execute_plan_with_gate(
+                                &guard,
+                                &exec_plan,
+                                log_ok,
+                                &before_first_modify,
+                            ),
                             Some(exec_plan.idle),
                         ),
                         evaluate::ExecutionPrep::Skipped {
@@ -441,6 +507,25 @@ fn run_real(config_path: Option<&Path>, verbose: bool) -> u8 {
                         tracing::warn!(path = %shown, reason = %display::escape_control(&reason), "临删复核局部故障");
                         summary.local_failed = true;
                     }
+                    Ok(audit::CandidateStep::StoppedBeforeFirstModify(
+                        BeforeModifyStop::ConfigChanged(reason),
+                    )) => {
+                        tracing::warn!(path = %shown, reason = %display::escape_control(&reason), "轮次内配置变化");
+                        break;
+                    }
+                    Ok(audit::CandidateStep::StoppedBeforeFirstModify(
+                        BeforeModifyStop::ConfigUnreadable(reason),
+                    )) => {
+                        tracing::error!(path = %shown, reason = %display::escape_control(&reason), "轮次内配置失效");
+                        summary.local_failed = true;
+                        break;
+                    }
+                    Ok(audit::CandidateStep::StoppedBeforeFirstModify(
+                        BeforeModifyStop::Shutdown,
+                    )) => {
+                        tracing::info!(path = %shown, "收到退出请求，停止启动当前及后续候选");
+                        break;
+                    }
                     Ok(audit::CandidateStep::Recorded(rec)) => {
                         if let Some(err) = &rec.error {
                             tracing::warn!(
@@ -465,6 +550,7 @@ fn run_real(config_path: Option<&Path>, verbose: bool) -> u8 {
     if summary.local_failed {
         println!("注意: 本轮存在局部故障，详情见日志与历史记录。");
     }
+    drop(slot_clear);
     if let Err(err) = round.finish(&summary_text) {
         eprintln!("ERROR {}", display::escape_control(&err.to_string()));
         return EXIT_OVERALL;
@@ -474,6 +560,82 @@ fn run_real(config_path: Option<&Path>, verbose: bool) -> u8 {
     } else {
         EXIT_OK
     }
+}
+
+fn run_daemon(config_path: Option<&Path>, dry_run: bool, verbose: bool) -> u8 {
+    let fixed_path = match config::resolve_config_path(config_path) {
+        Ok(path) => path,
+        Err(err) => return command_error(err),
+    };
+    let initial_snap = match config::load_fixed(&fixed_path) {
+        Ok(snap) => snap,
+        Err(err) => return command_error(err),
+    };
+    let mode_label = if dry_run { "预演" } else { "清理" };
+    if admit_snapshot(&initial_snap, mode_label).is_err() {
+        return EXIT_OVERALL;
+    }
+    let signals = match SignalWatcher::install() {
+        Ok(watcher) => watcher,
+        Err(err) => return command_error(format!("无法注册退出信号处理器: {err}")),
+    };
+    let slot = ActiveLogSlot::new();
+    if runlog::install_slot(&slot, verbose).is_err() {
+        eprintln!("WARN 诊断订阅者已存在，daemon 运行日志输出可能不完整。");
+    }
+
+    let mut next_snap = Some(initial_snap);
+    let mut last_interval = Duration::ZERO;
+    if let Some(ref s) = next_snap {
+        last_interval = s.check_interval;
+    }
+
+    loop {
+        if signals.is_quit() {
+            break;
+        }
+        let snap = match next_snap.take() {
+            Some(snap) => snap,
+            None => match config::load_fixed(&fixed_path) {
+                Ok(loaded) => loaded,
+                Err(err) => {
+                    eprintln!("ERROR {}", display::escape_control(&err.to_string()));
+                    if signals.wait_interval(last_interval) {
+                        break;
+                    }
+                    continue;
+                }
+            },
+        };
+        let Ok(admitted) = admit_snapshot(&snap, mode_label) else {
+            if signals.wait_interval(last_interval) {
+                break;
+            }
+            continue;
+        };
+        last_interval = snap.check_interval;
+        if signals.is_quit() {
+            break;
+        }
+
+        if dry_run {
+            let _ = run_dry_with(&snap, admitted, LogSink::Slot(&slot));
+        } else {
+            let _ = run_real_with(
+                &snap,
+                admitted,
+                LogSink::Slot(&slot),
+                &|| signals.is_quit(),
+                true,
+            );
+        }
+
+        if signals.wait_interval(last_interval) {
+            break;
+        }
+    }
+
+    EXIT_OK
 }
 
 /// 一轮扫描的最终呈现：标准输出与退出码。终端诊断不在这里：它们只经 `tracing` 发出，

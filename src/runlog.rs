@@ -783,6 +783,77 @@ impl<'a> MakeWriter<'a> for RunLog {
     }
 }
 
+/// daemon 跨轮可切换的活动运行日志槽位：轮次期间挂载，轮间清零以彻底释放文件句柄。
+#[derive(Clone, Default)]
+pub struct ActiveLogSlot {
+    active: Arc<Mutex<Option<RunLog>>>,
+}
+
+impl ActiveLogSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, log: Option<RunLog>) {
+        let mut guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = log;
+    }
+}
+
+pub struct SlotWriter(Option<EventWriter>);
+
+impl Write for SlotWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match &mut self.0 {
+            Some(writer) => writer.write(data),
+            None => Ok(data.len()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.0 {
+            Some(writer) => writer.flush(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<'a> MakeWriter<'a> for ActiveLogSlot {
+    type Writer = SlotWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        let guard = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        SlotWriter(guard.as_ref().map(RunLog::make_writer))
+    }
+}
+
+/// 为 daemon 安装全局订阅者（整个进程一次）：终端层始终有效，文件层随活动轮次动态挂载。
+pub fn install_slot(
+    slot: &ActiveLogSlot,
+    verbose: bool,
+) -> Result<(), tracing_subscriber::util::TryInitError> {
+    let stderr_level = if verbose {
+        LevelFilter::DEBUG
+    } else {
+        LevelFilter::WARN
+    };
+    let stderr_layer = tracing_subscriber::fmt::layer()
+        .with_writer(io::stderr)
+        .without_time()
+        .with_ansi(false)
+        .with_target(false)
+        .with_filter(stderr_level);
+    let file_layer = tracing_subscriber::fmt::layer()
+        .with_writer(slot.clone())
+        .without_time()
+        .with_ansi(false)
+        .with_filter(LevelFilter::INFO);
+    tracing_subscriber::registry()
+        .with(stderr_layer)
+        .with(file_layer)
+        .try_init()
+}
+
 /// 安装全局 tracing 订阅者：文件层（INFO 及以上，日志不可用时省略）与标准错误层。
 ///
 /// 标准错误层默认只输出 WARN 及以上；`verbose` 时输出 DEBUG 及以上。

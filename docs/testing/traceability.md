@@ -12,8 +12,8 @@
 
 | 项目 | 当前值 |
 | --- | --- |
-| 基线提交 | `26215b0`（P4 交付）；设计基线 `c81a6c6` |
-| 实施范围 | P0–P5，配置与预演、`init`、`history`、审计写作端、受限永久删除与真实单轮 `dustoff run`；P6（`daemon`、信号重载与发布交付）未授权 |
+| 基线提交 | `60df876`（P5 交付）；设计基线 `c81a6c6` |
+| 实施范围 | P0–P6，配置与预演、`init`、`history`、审计写作端、受限永久删除与真实单轮 `dustoff run`、`daemon` 后台调度及发布交付检查 |
 | 执行环境 | Ubuntu 24.04 系统，内核 5.15.0-198-generic，x86_64，远程 devspace 工作区 |
 | 日常稳定版 | `rustc 1.94.0`（stable） |
 | 最低支持版 | `rustc 1.90.0`（MSRV，`rust-version = "1.90.0"`） |
@@ -27,12 +27,12 @@
 | `cargo fmt --all --check` | Linux，stable 1.94.0 | 通过 |
 | `cargo +1.94.0 clippy --locked --all-targets -- -D warnings` | Linux，stable 1.94.0 | 通过 |
 | `cargo +1.94.0 clippy --locked --all-targets --target x86_64-pc-windows-gnu -- -D warnings` | 交叉 Windows，stable 1.94.0 | 通过（仅静态检查） |
-| `cargo +1.94.0 test --locked` | Linux，stable 1.94.0 | 通过：单元 177，初始化与历史 7，CLI 预演集成 29，P5 真实清理集成 9，回归 29，第二轮及后续修复 25，访问轨迹 6，绑定挂载 27，归属清单 55，验证缺口 9，共 363 通过、0 忽略。Windows 集成单独执行 |
-| `cargo +1.90.0 test --locked` | Linux，MSRV 1.90.0 | 通过：363（同上分布，0 忽略） |
+| `cargo +1.94.0 test --locked` | Linux，stable 1.94.0 | 通过：单元 180，初始化与历史 7，CLI 预演集成 29，P5 真实清理集成 9，P6 daemon 集成 7，回归 29，第二轮及后续修复 25，访问轨迹 6，绑定挂载 27，归属清单 55，验证缺口 9，共 383 通过、0 忽略。Windows 集成单独执行 |
+| `cargo +1.90.0 test --locked` | Linux，MSRV 1.90.0 | 通过：383（同上分布，0 忽略） |
 | `cargo +1.90.0 build --locked` | Linux，MSRV 1.90.0 | 通过 |
-| `cargo +1.94.0 build --release --locked` | Linux，stable 1.94.0 | 通过 |
-| `cargo +1.94.0 check --locked --all-targets --target x86_64-pc-windows-gnu` | 交叉 Windows，stable 1.94.0 | 通过（仅编译检查） |
-| 锁定依赖交叉构建单元测试、history 与 windows_reparse，原生串行执行 | Windows AMD64 NTFS，Rust 1.94.0 / 1.90.0 GNU | 各 121 项单元、6 项初始化与历史集成、13 项 Windows 专项集成通过（共 140 项，0 忽略） |
+| `cargo +1.94.0 build --release --locked` | Linux，stable 1.94.0 | 通过（并完成隔离冒烟检查） |
+| `cargo +1.94.0 build --release --locked --target x86_64-pc-windows-gnu` | 交叉 Windows，stable 1.94.0 | 通过（并在原生 Windows 沙箱完成冒烟检查） |
+| 锁定依赖交叉构建单元测试、history 与 windows_reparse，原生串行执行 | Windows AMD64 NTFS，Rust 1.94.0 / 1.90.0 GNU | 各 125 项单元、6 项初始化与历史集成、15 项 Windows 专项集成通过（共 146 项，0 忽略） |
 | `cargo +1.94.0 tree --locked` | Linux | 依赖图中无 tokio |
 | `git diff --check` 与新增未跟踪文件空白检查 | 仓库 | 通过 |
 | `check-docs.mjs . --strict-warnings --check-code-refs` | 文档 | 0 错误；1 告警为 `docs/frd.md` 末尾空行（原始 FRD，受保护）；1 建议为 `docs/design/verification.md` 超软预算 |
@@ -60,6 +60,22 @@
 | P4-01 | 九字段严格类型与取值校验（对象形式状态/来源、含 NUL 路径、非法闰日/毫秒时间戳、缺键/重复键/多键、失败或锁拦截带非零释放字节），对照合法九字段记录 | 已修复并复核通过：`history::tests::strict_record_shape_and_reason_rules`、`history::audit::tests::invalid_tail_and_invalid_outcomes_are_rejected_without_writing`、Linux 发布版（15 项非法 + 3 项正例）与 Windows 两版 CLI 均退出 2、总计 0 且 `incomplete=true`；写入端拒绝该坏尾行并保留原文 |
 | P4-02 | 持锁后与写入前尾行及行界逐次核验（Linux 外部句柄等长改写末行换行为空格；Windows 不截断的外部句柄覆写） | 已修复并复核通过：Linux 经 `equal_length_tail_change_is_rejected_before_append` 与 `candidate_append_rechecks_an_equal_length_changed_tail` 确认在开始前与追加前停止并保留原文；Windows 经 `candidate_mandatory_lock_blocks_external_equal_length_overwrite` 确认强制锁返回错误 33 阻止外部覆写，且持锁句柄行界失配时停止追加 |
 | P4-03 | 错误摘要与 `[measurement_incomplete]` 独立校验（无原因的 `unknown`、`failed`、`partial` 及非法标记前缀），对照合法含原因记录 | 已修复并复核通过：写入端 `Journal::append` 在落盘前拒绝并保留空文件，进入粘性停止；Linux 发布版与 Windows 两版 CLI 对非法记录均退出 2 且不计入有效统计，合法带原因的 `unknown` 退出 0 且 `incomplete=true` |
+
+### P6 后台调度、信号重载与发布冒烟（2026-12-17）
+
+- Linux 双版本（1.94.0 与 1.90.0）：`tests/p6_daemon.rs` 7 项端到端用例、单元 `signals::tests::monotonic_wait_cancels_promptly_on_quit_and_prioritizes_quit_at_expiry`、`config::tests::check_interval_and_raw_bytes_are_preserved_in_snapshot`、`execute::tests::before_first_modify_stops_cleanly_without_deleting_anything` 全部通过（全量各 383 项，0 忽略）。覆盖：首轮立即执行、等待期释放全部轮次锁并可由独立 `run --dry-run` 接入、`SIGTERM` 与 `SIGINT` 中断 `24h` 等待并正常退出 `0`、`/proc/<pid>/status` 验证不捕获 `SIGHUP`（仅捕获 `SIGINT`/`SIGTERM`）、配置重载失败暂停清理且不降级为预演、恢复有效配置后生效新排除与新间隔、`daemon --dry-run` 重载保持只读、相对路径配置与原子替换、锁竞争下更新 `check_interval` 并继续调度，以及历史路径在轮次间切换。
+- Windows 双版本（1.94.0 与 1.90.0）：125 项单测（含 `windows_console_handler_installs_and_reads_global_quit_flag`）与 15 项 `windows_reparse`（新增 `daemon_rejects_empty_config_on_startup_without_side_effects` 与 `daemon_runs_immediately_releases_locks_and_reloads_on_ntfs`）通过（共 146 项，0 忽略）。
+- 双平台发布构建与隔离冒烟：`target/release/dustoff`（Linux）与 `target/x86_64-pc-windows-gnu/release/dustoff.exe`（Windows，SHA-256 校验后在 `F:\RemoteAgentTemp` 运行）均通过 `--help`、`--version`、`init` 与空扫描根 `run --dry-run` 隔离冒烟检查。
+
+### P6 / V1 独立准出复核（2026-12-17）
+
+**审查结论：PASS WITH NOTES（准予完成 V1 P0–P6 全部阶段收尾交付；保留既有环境与工程边界说明）。**
+
+| 审查项 | 条件与对抗复现 | 复核结果 |
+| --- | --- | --- |
+| 启动校验零副作用 | Linux 与 Windows 发布版分别以盘符/根目录（`/`、`D:/`）、`~`、`check_interval = "0s"`、`safety_cooldown = "59s"` 启动 `daemon` 与 `daemon --dry-run` | 全部以退出码 `1` 拒绝且零日志目录、零数据锁或历史创建 |
+| 轮次内逐字节门控（真实发布版） | Linux 发布版通过 `strace` 轨迹证明 `config.toml` 在启动与每个候选修改前均独立重开核验（2 候选共 ≥ 3 次）；在首次修改前与删除中途分别以等长同修改时间注释替换 | 首次修改前替换使 `a-rs`/`b-rs`/`c-rs` 全部保留且历史为 0 条；`a-rs` 已开始删除后替换使 `a-rs` 完成记录 1 条，随后 `b-rs`/`c-rs` 立即停止并保持不变 |
+| 预演与真实 `daemon` 重载恢复 | Linux 发布版 `daemon --dry-run` 经历非法 TOML 后恢复合法配置并用 `SIGINT` 退出；Windows 发布版（`dustoff-release.exe`）相对 `-c conf\config.toml` 首轮清退单链接只读文件并保留内部 Junction，损坏配置暂停清理后再恢复生效 | 两平台均通过：预演重载保持零删除零历史、`SIGINT` 退出 `0`；Windows 故障暂停与恢复符合契约；同时实测记录单扁平目录含 6000 文件时逐叶子复核 $O(N^2)$ 遍历耗时较长（1500 文件可于 8s 内正常完成）的工程特性 |
 
 ### P5 受限删除与真实清理（2026-12-17）
 
@@ -125,7 +141,8 @@ Task 2.1 两版均用对应的官方 Windows GNU 工具链（发行清单 SHA-25
 | 初始化和配置保护 | [初始化](../design/api-contract.md#配置路径与初始化) | `tests/history.rs`、`src/platform/checked_file.rs` | U、I、R | 双平台通过 |
 | 共享锁和全文件统计 | [查询结果](../design/api-contract.md#历史查询结果) | `tests/history.rs`、`src/history.rs` | U、I、R | 双平台通过 |
 | 三锁、开始事件与逐条追加 | [追加确认](../design/observability.md#历史追加成功判据) | `src/runner/audit.rs`、`src/history/audit.rs` | U、R | 双平台已知结果通过 |
-| 未接通命令不误报成功 | [命令分流](../design/api-contract.md#命令分流与生命周期) | `tests/cli_dry_run.rs` 真实 run 校验与 `daemon` 未接通拒绝用例 | I | 已覆盖（P5 已接通 `run`，`daemon` 仍拒） |
+| 命令分流与启动校验 | [命令分流](../design/api-contract.md#命令分流与生命周期) | `tests/cli_dry_run.rs` 启动失效校验；`tests/p6_daemon.rs`、`tests/windows_reparse.rs` | I、R | 双平台全部子命令已接通并通过 |
+| daemon 调度、等待释放锁、信号退出与配置重载 | [daemon 首轮与轮间等待](../design/api-contract.md#daemon-首轮与轮间等待)、[配置失效与恢复](../design/api-contract.md#daemon-配置失效与恢复)、[轮次内配置变化](../design/api-contract.md#轮次内配置变化) | `src/signals.rs`、`src/config.rs`、`src/execute.rs` 单元；`tests/p6_daemon.rs`；`tests/windows_reparse.rs` | U、I、R | Linux 端到端及 Windows 首轮/重载/处理器注册通过（Windows 交互控制台 `Ctrl+C` 按键见缺口） |
 | 受限永久删除、选择性清理与临删复核 | [评估与执行交接](../design/cleanup-safety.md#评估与执行交接)、[重叠候选与删除前复核](../design/cleanup-safety.md#重叠候选与删除前复核) | `src/platform/delete.rs`、`src/execute.rs`、`src/evaluate.rs` 单元；`tests/p5_real_run.rs`、`tests/windows_reparse.rs` | U、I、R | 双平台沙箱通过 |
 | 硬链接最后链接实际释放计量与 `unknown` 归并 | [硬链接与释放量](../design/cleanup-safety.md#硬链接与释放量)、[删除结果未知](../design/observability.md#清理结果与成功次数) | `tests/p5_real_run.rs`（含 `unlinkat` `EIO` 注入）；`tests/windows_reparse.rs` | I、R | 双平台沙箱通过 |
 | Windows 只读单次重试、恢复与多链接保留 | [Windows 只读重试与硬链接](../design/cleanup-safety.md#windows-只读重试与硬链接) | `src/platform/delete.rs` 单元；`tests/windows_reparse.rs` 原生集成 | U、R | Windows 两版沙箱通过 |
@@ -246,7 +263,7 @@ Task 2.1 两版均用对应的官方 Windows GNU 工具链（发行清单 SHA-25
 | 排除路径身份解析 | `resolve_exclusion_identities` 只读取配置中排除路径自身的元数据，并跟随链接以扩大排除范围；不读取排除目录内容 | 作为已知取舍记录；不属于扫描根的核验链 |
 | 真实清理与历史追加的衔接 | P5 已在 Linux 与 Windows 沙箱接通并覆盖三锁、开始/结果日志故障、审计缺口停止与实际字节计量 | 断电持久性与 Windows `SetFileInformationByHandle` `EIO` 故障注入未实测 |
 | 真实删除、删除结果未知、受限只读重试 | P5 已实现并通过双平台沙箱全量回归与独立准出复核；Linux 注入 `unlinkat` `EIO` 覆盖 `unknown` | 未知标签重解析点端到端与非 `EIO` 内核级故障未覆盖 |
-| daemon 调度、配置重载、信号退出 | P6 未授权实施 | 不适用于本轮 |
+| daemon 调度、配置重载、信号退出 | P6 已在 Linux（含 `SIGTERM`/`SIGINT` 与 `SigCgt` 不捕获 `SIGHUP`）及 Windows（首轮、锁释放、配置重载与 `SetConsoleCtrlHandler` 注册卸载）实测通过；交互式 Win32 控制台按键 `Ctrl+C` 未经独立交互会话下发 | 保留记录为 Windows 交互控制台现场触发未实测，其余调度与重载能力均已验证 |
 
 ## 依赖资格现状
 
@@ -266,7 +283,8 @@ Task 2.1 两版均用对应的官方 Windows GNU 工具链（发行清单 SHA-25
 | tracing | 0.1.45 | MIT | 1.71.0 | 事件分级 |
 | tracing-subscriber | 0.3.24 | MIT | 1.71.0 | 文件层与标准错误层的格式化 |
 | rustix | 1.1.6（仅 Linux，`fs`、`rand` 特性） | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 1.65 | `statx` 挂载 ID、`O_NOFOLLOW`、`getrandom`（归属令牌） |
+| signal-hook | 0.3.18（仅 Linux，无默认特性） | Apache-2.0/MIT | 1.90.0 实测通过 | 仅 `flag::register` 注册 `SIGINT` 与 `SIGTERM` 设置退出标志；不引入 `cc`/`channel`/`iterator` |
 | tempfile | 3.27.0（dev） | MIT OR Apache-2.0 | 1.63 | 测试沙箱 |
-| windows-sys | 0.101.0（仅 Windows 目标） | MIT OR Apache-2.0 | 1.85 | 句柄身份、链接数与 reparse 标签的只读查询、清单首次发布 `MoveFileExW`；启用 Win32_Foundation、Win32_Security_Cryptography（仅 `BCryptGenRandom`）、Win32_Storage_FileSystem、Win32_System_SystemServices；`unsafe` 仅位于平台访问模块的 FFI 段 |
+| windows-sys | 0.101.0（仅 Windows 目标） | MIT OR Apache-2.0 | 1.85 | 句柄身份、链接数与 reparse 标签的只读查询、清单首次发布 `MoveFileExW`、P5 受限删除恢复、P6 `SetConsoleCtrlHandler`；启用 Win32_Foundation、Win32_Security_Cryptography（仅 `BCryptGenRandom`）、Win32_Storage_FileSystem、Win32_System_Console、Win32_System_SystemServices；`unsafe` 仅位于平台与信号模块的 FFI 段 |
 
 Windows 只读观察依赖 windows-sys 已按维护者批准加入，详见 [Windows 只读观察依赖与交叉检查](../engineering/build-and-release.md#windows-只读观察依赖与交叉检查)。

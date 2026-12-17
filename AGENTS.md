@@ -5,7 +5,9 @@ Dustoff 是 Rust 编写的 Linux / Windows 构建产物定时清理工具，按�
 
 2026-12-17 维护者批准 Windows 清单首次发布方案 A。允许既有 `windows-sys` 的 `MoveFileExW`（标志为 0）仅用于同目录运行日志归属清单首次发布，不覆盖、不重试。见 [ADR-SAFE-051](docs/adr/topics/safety.md#adr-safe-051)。
 
-2026-12-17 维护者追加授权 **P5**（受限永久删除与真实单轮 `dustoff run`，含限定在沙箱测试内的 Windows 单链接 `FILE_ATTRIBUTE_READONLY` 清除、单次重试与安全恢复），全部测试仍严禁操作真实用户目录，且未新增或替换 crate、未新增特性；**P6（`daemon` 后台调度、信号重载与发布交付）、`git commit` / `git push` 与真实用户目录操作仍需另行授权**。
+2026-12-17 维护者追加授权 **P5**（受限永久删除与真实单轮 `dustoff run`，含限定在沙箱测试内的 Windows 单链接 `FILE_ATTRIBUTE_READONLY` 清除、单次重试与安全恢复），全部测试仍严禁操作真实用户目录，且未新增或替换 crate、未新增特性；P5 改动已提交至 `60df876`。
+
+2026-12-17 维护者追加授权 **P6**（`daemon` 后台调度、信号重载与发布交付），并确认按 [ADR-ENG-010](docs/adr/topics/engineering.md#adr-eng-010) 在 Linux 引入 `signal-hook 0.3.18`（`default-features = false`，仅 `SIGINT`/`SIGTERM` 标志注册）、在既有 Windows `windows-sys 0.101.0` 启用 `Win32_System_Console`（仅 `SetConsoleCtrlHandler`）。**`git commit` / `git push` 与真实用户目录操作仍需另行授权**。
 
 ## 按任务阅读
 

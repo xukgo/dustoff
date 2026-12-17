@@ -1,6 +1,6 @@
 //! 审计轮次的资源与顺序。
 use crate::config::{INSTANCE_LOCK_NAME, LOG_LOCK_NAME, Snapshot};
-use crate::execute::ExecOutcome;
+use crate::execute::{BeforeModifyStop, ExecOutcome};
 use crate::history::{
     self, Status,
     audit::{Journal, Outcome, Subject},
@@ -37,6 +37,7 @@ pub(crate) enum Error {
 pub(crate) enum CandidateStep {
     Skipped(String),
     FailedNoRecord(String),
+    StoppedBeforeFirstModify(BeforeModifyStop),
     Recorded(Outcome),
 }
 
@@ -99,7 +100,8 @@ impl<'a> Round<'a> {
         match self.run_candidate(&mut owned, |_| (ExecOutcome::Recorded(finish()), None))? {
             CandidateStep::Recorded(_)
             | CandidateStep::Skipped(_)
-            | CandidateStep::FailedNoRecord(_) => Ok(()),
+            | CandidateStep::FailedNoRecord(_)
+            | CandidateStep::StoppedBeforeFirstModify(_) => Ok(()),
         }
     }
 
@@ -126,6 +128,10 @@ impl<'a> Round<'a> {
             ExecOutcome::FailedBeforeStart(reason) => {
                 self.stopped = false;
                 Ok(CandidateStep::FailedNoRecord(reason))
+            }
+            ExecOutcome::StoppedBeforeFirstModify(stop) => {
+                self.stopped = false;
+                Ok(CandidateStep::StoppedBeforeFirstModify(stop))
             }
             ExecOutcome::Recorded(outcome) => {
                 self.commit(subject, outcome.clone())?;

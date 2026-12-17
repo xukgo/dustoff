@@ -616,3 +616,91 @@ fn clear_readonly_for_cleanup(path: &Path) {
         let _ = fs::set_permissions(path, perm);
     }
 }
+
+#[test]
+fn daemon_rejects_empty_config_on_startup_without_side_effects() -> TestResult {
+    let env = Env::new()?;
+    let config = env.root().join("config.toml");
+    fs::write(
+        &config,
+        format!(
+            "scan_roots = []\n[logging]\nlog_dir = \"{}\"\n",
+            slash(&env.root().join("logs"))
+        ),
+    )?;
+    for args in [vec!["daemon", "--dry-run"], vec!["daemon"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_dustoff"))
+            .env("USERPROFILE", env.root().join("home"))
+            .env("LOCALAPPDATA", env.root().join("local"))
+            .env("APPDATA", env.root().join("local"))
+            .arg("-c")
+            .arg(&config)
+            .args(&args)
+            .current_dir(env.root())
+            .output()?;
+        let (out, err) = text(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {out}{err}");
+        assert!(err.contains("ERROR"), "{err}");
+    }
+    assert!(!env.root().join("logs").exists());
+    assert!(!history_files(&env.root().join("local"))?);
+    Ok(())
+}
+
+#[test]
+fn daemon_runs_immediately_releases_locks_and_reloads_on_ntfs() -> TestResult {
+    use std::process::Stdio;
+    let env = Env::new()?;
+    let p1 = env.root().join("projects/p1");
+    cargo_project(&p1)?;
+    age_tree(&p1)?;
+
+    let config = env.root().join("config.toml");
+    let cfg_body = format!(
+        "scan_roots = [\"{}\"]\ncheck_interval = \"250ms\"\ndefault_idle_time = \"72h\"\n[logging]\nlog_dir = \"{}\"\n",
+        slash(&env.root().join("projects")),
+        slash(&env.root().join("logs"))
+    );
+    fs::write(&config, &cfg_body)?;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dustoff"))
+        .env("USERPROFILE", env.root().join("home"))
+        .env("LOCALAPPDATA", env.root().join("local"))
+        .env("APPDATA", env.root().join("local"))
+        .arg("-c")
+        .arg(&config)
+        .arg("daemon")
+        .current_dir(env.root())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline && p1.join("target").exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let deleted_first = !p1.join("target").exists();
+
+    // 写入非法配置再放置新候选，确认暂停清理；随后恢复合法配置确认重载生效。
+    fs::write(&config, "invalid = [toml")?;
+    let p2 = env.root().join("projects/p2");
+    cargo_project(&p2)?;
+    age_tree(&p2)?;
+    std::thread::sleep(Duration::from_millis(800));
+    let paused_on_invalid = p2.join("target").exists();
+
+    fs::write(&config, &cfg_body)?;
+    let deadline2 = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline2 && p2.join("target").exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let recovered_second = !p2.join("target").exists();
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(deleted_first, "Windows daemon 启动首轮应立即清理 p1");
+    assert!(paused_on_invalid, "配置重载失败时不得使用旧配置清理 p2");
+    assert!(recovered_second, "恢复合法配置后下一轮应重载并清理 p2");
+    Ok(())
+}

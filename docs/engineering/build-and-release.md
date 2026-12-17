@@ -69,14 +69,15 @@
 
 ## Windows 只读观察依赖与交叉检查
 
-维护者批准的 `windows-sys` 用途包括：P3–P4 的身份、链接数与重解析点只读查询、`BCryptGenRandom` 归属令牌随机源与[清单首次发布](../design/observability.md#清单写入协议)（`MoveFileExW`，标志为 0）；以及 2026-12-17 授权 P5 使用既有特性内的句柄级受限删除、单链接只读属性单次重试清除与安全恢复（`SetFileInformationByHandle`、`FileDispositionInfo`/`FileDispositionInfoEx`、`FileBasicInfo`、`CloseHandle`）。`Cargo.toml` 与 `Cargo.lock` 未新增 crate 或特性，依赖只在 Windows 目标下引入，Linux 构建图不含该依赖。`unsafe` 仅位于平台访问模块的 FFI 段，每个调用紧邻 `SAFETY` 注释并由 `#[expect(unsafe_code)]` 标明范围。
+维护者批准的 `windows-sys` 用途包括：P3–P4 的身份、链接数与重解析点只读查询、`BCryptGenRandom` 归属令牌随机源与[清单首次发布](../design/observability.md#清单写入协议)（`MoveFileExW`，标志为 0）；2026-12-17 授权 P5 使用既有特性内的句柄级受限删除、单链接只读属性单次重试清除与安全恢复（`SetFileInformationByHandle`、`FileDispositionInfo`/`FileDispositionInfoEx`、`FileBasicInfo`、`CloseHandle`）；以及 2026-12-17 授权 P6 启用 `Win32_System_Console` 仅用于 `SetConsoleCtrlHandler` 退出标志。`windows-sys` 只在 Windows 目标下引入，Linux 构建图不含该依赖；Linux 信号退出按维护者批准引入 `signal-hook 0.3.18`（`default-features = false`）。`unsafe` 仅位于平台与信号模块的 FFI 段，每个调用紧邻 `SAFETY` 注释并由 `#[expect(unsafe_code)]` 标明范围。
 
 ### 依赖与特性
 
 | 依赖 | 版本与约束 | 许可证 | 声明 MSRV | 启用特性 | 用途 |
 | --- | --- | --- | --- | --- | --- |
-| windows-sys | 0.101.0（Cargo.toml 声明，锁文件固定） | MIT OR Apache-2.0 | 1.85 | Win32_Foundation、Win32_Security_Cryptography、Win32_Storage_FileSystem、Win32_System_SystemServices | 句柄身份（`GetFileInformationByHandle`）、链接数、reparse 标签（`GetFileInformationByHandleEx`）、清单首次发布 `MoveFileExW`、P5 受限句柄删除与单链接只读恢复（`SetFileInformationByHandle`、`CloseHandle`）；`Win32_Security_Cryptography` 仅用于 `BCryptGenRandom` 取得归属令牌随机数（未新增 crate 或特性） |
-| rustix（仅 Linux） | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 1.65 | fs、rand | `statx` 挂载 ID、`O_NOFOLLOW`、`openat2`/`unlinkat`/`RawDir`、`getrandom`（归属令牌随机数，未新增 crate） |
+| windows-sys | 0.101.0（Cargo.toml 声明，锁文件固定） | MIT OR Apache-2.0 | 1.85 | Win32_Foundation、Win32_Security_Cryptography、Win32_Storage_FileSystem、Win32_System_Console、Win32_System_SystemServices | 句柄身份（`GetFileInformationByHandle`）、链接数、reparse 标签（`GetFileInformationByHandleEx`）、清单首次发布 `MoveFileExW`、P5 受限句柄删除与单链接只读恢复（`SetFileInformationByHandle`、`CloseHandle`）、P6 `SetConsoleCtrlHandler` 退出标志；`Win32_Security_Cryptography` 仅用于 `BCryptGenRandom` |
+| rustix（仅 Linux） | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | 1.65 | fs、rand | `statx` 挂载 ID、`O_NOFOLLOW`、`openat2`/`unlinkat`/`RawDir`、`getrandom`（归属令牌随机数） |
+| signal-hook（仅 Linux） | 0.3.18 | Apache-2.0/MIT | 1.90.0 实测通过 | 无默认特性（`default-features = false`） | 仅 `flag::register` 注册 `SIGINT` 与 `SIGTERM` 设置退出标志，避免接管 `SIGHUP` |
 
 ### 交叉检查命令
 

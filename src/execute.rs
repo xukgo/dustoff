@@ -19,6 +19,14 @@ use crate::platform::{
 };
 use crate::shield::{Cause, Gate, Guard};
 
+/// 首次修改前配置复核或退出中断的原因（此时未对当前候选执行任何删除或属性修改）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BeforeModifyStop {
+    ConfigChanged(String),
+    ConfigUnreadable(String),
+    Shutdown,
+}
+
 /// 单候选执行结果，明确区分未发生修改的停止与已进入删除后的审计结果。
 #[derive(Debug)]
 pub(crate) enum ExecOutcome {
@@ -28,6 +36,8 @@ pub(crate) enum ExecOutcome {
     SkippedBeforeStart(String),
     /// 未开始任何破坏性操作即因路径/边界无法核验停止，按局部故障退出 2，不写入清理历史。
     FailedBeforeStart(String),
+    /// 临删复核完成、首次修改前因配置变化/配置不可读/退出请求停止，不写入清理历史。
+    StoppedBeforeFirstModify(BeforeModifyStop),
     /// 已有明确审计状态（含已确认的锁拦截、成功、部分清理、失败或结果未知）。
     Recorded(Outcome),
 }
@@ -36,6 +46,7 @@ struct State<'a> {
     guard: &'a Guard<'a>,
     candidate_path: &'a Path,
     log_ok: &'a dyn Fn() -> Result<(), String>,
+    before_first_modify: &'a dyn Fn() -> Result<(), BeforeModifyStop>,
     deleted_links: BTreeMap<FileIdentity, u64>,
     attempted: bool,
     removed_entries: usize,
@@ -46,6 +57,7 @@ struct State<'a> {
 
 enum Stop {
     LogFailed(String),
+    BeforeFirstModify(BeforeModifyStop),
     BusyLock(String),
     Marker(String),
     Error {
@@ -57,10 +69,20 @@ enum Stop {
     },
 }
 
+#[cfg(test)]
 pub(crate) fn execute_plan(
     guard: &Guard<'_>,
     plan: &ExecutionPlan,
     log_ok: &dyn Fn() -> Result<(), String>,
+) -> ExecOutcome {
+    execute_plan_with_gate(guard, plan, log_ok, &|| Ok(()))
+}
+
+pub(crate) fn execute_plan_with_gate(
+    guard: &Guard<'_>,
+    plan: &ExecutionPlan,
+    log_ok: &dyn Fn() -> Result<(), String>,
+    before_first_modify: &dyn Fn() -> Result<(), BeforeModifyStop>,
 ) -> ExecOutcome {
     if let Err(err) = log_ok() {
         return ExecOutcome::LogFailedBeforeStart(err);
@@ -75,6 +97,7 @@ pub(crate) fn execute_plan(
         guard,
         candidate_path: &plan.candidate.path,
         log_ok,
+        before_first_modify,
         deleted_links: BTreeMap::new(),
         attempted: false,
         removed_entries: 0,
@@ -91,6 +114,10 @@ pub(crate) fn execute_plan(
             state.stop = Some(Stop::LogFailed(err));
         } else if let Err(stop) = check_outer_boundary(state.guard, state.candidate_path) {
             state.stop = Some(stop);
+        } else if !state.attempted
+            && let Err(err) = (state.before_first_modify)()
+        {
+            state.stop = Some(Stop::BeforeFirstModify(err));
         } else if let Some(parent) = anchor.parent() {
             state.attempted = true;
             match remove_empty_dir(parent, anchor.candidate_name(), plan.tree.id, plan.mount) {
@@ -154,6 +181,7 @@ fn finish_state(state: State<'_>, preserve_self: bool) -> ExecOutcome {
                 })
             }
         }
+        Some(Stop::BeforeFirstModify(err)) => ExecOutcome::StoppedBeforeFirstModify(err),
         Some(Stop::BusyLock(reason)) => {
             if state.removed_entries == 0 {
                 ExecOutcome::Recorded(Outcome {
@@ -254,6 +282,12 @@ impl State<'_> {
                     self.stop = Some(stop);
                     return;
                 }
+                if !self.attempted
+                    && let Err(err) = (self.before_first_modify)()
+                {
+                    self.stop = Some(Stop::BeforeFirstModify(err));
+                    return;
+                }
                 self.attempted = true;
                 match remove_empty_dir(dir_handle, sub_name, sub_plan.id, sub_plan.mount) {
                     DeleteOutcome::Removed { .. } => {
@@ -312,6 +346,12 @@ impl State<'_> {
                 len: leaf.len,
                 is_symlink: leaf.is_symlink,
             };
+            if !self.attempted
+                && let Err(err) = (self.before_first_modify)()
+            {
+                self.stop = Some(Stop::BeforeFirstModify(err));
+                return;
+            }
             self.attempted = true;
             let mut retry_ok = || -> Result<(), String> {
                 self.verify_dir_boundary(dir_path, dir_handle, plan)
@@ -321,6 +361,11 @@ impl State<'_> {
                         | Stop::Marker(r)
                         | Stop::Unknown { reason: r }
                         | Stop::Error { reason: r, .. } => r,
+                        Stop::BeforeFirstModify(BeforeModifyStop::ConfigChanged(r))
+                        | Stop::BeforeFirstModify(BeforeModifyStop::ConfigUnreadable(r)) => r,
+                        Stop::BeforeFirstModify(BeforeModifyStop::Shutdown) => {
+                            "收到退出请求，停止操作".into()
+                        }
                     })
             };
             let outcome = remove_leaf(dir_handle, &leaf.name, &expect, plan.mount, &mut retry_ok);
@@ -875,6 +920,32 @@ mod tests {
         assert!(dir.path().join("projects/demo/target/a.bin").exists());
         assert_eq!(fs::read(sentinel_a.join("keep_a.txt"))?, b"a");
         assert_eq!(fs::read(sentinel_b.join("keep_b.txt"))?, b"b");
+        Ok(())
+    }
+
+    #[test]
+    fn before_first_modify_stops_cleanly_without_deleting_anything()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = tempfile::tempdir()?;
+        let (snap, _dir) = setup_cargo_fixture(base.path(), &["a.bin", "b.bin"])?;
+        let guard = make_guard(&snap)?;
+        let plan = first_ready_plan(&guard)?;
+
+        for expected in [
+            BeforeModifyStop::ConfigChanged("changed".into()),
+            BeforeModifyStop::ConfigUnreadable("missing".into()),
+            BeforeModifyStop::Shutdown,
+        ] {
+            let out = execute_plan_with_gate(&guard, &plan, &|| Ok(()), &|| Err(expected.clone()));
+            match out {
+                ExecOutcome::StoppedBeforeFirstModify(actual) => assert_eq!(actual, expected),
+                other => {
+                    return Err(format!("expected StoppedBeforeFirstModify, got {other:?}").into());
+                }
+            }
+            assert!(plan.candidate.path.join("a.bin").exists());
+            assert!(plan.candidate.path.join("b.bin").exists());
+        }
         Ok(())
     }
 }
