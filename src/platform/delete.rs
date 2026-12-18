@@ -869,9 +869,6 @@ mod imp {
         if id != expected.id || id.dev != expected_mount {
             return Err(format!("目标 {label} 身份或卷发生外部变化，拒绝删除"));
         }
-        if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-            return Err(format!("目标 {label} 变为目录，拒绝操作"));
-        }
         if expected.is_symlink {
             if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
                 return Err(format!("目标 {label} 不再是符号链接"));
@@ -882,6 +879,9 @@ mod imp {
                 return Err(format!("目标 {label} 重解析标签变为 {tag:#x}，禁止解除"));
             }
         } else {
+            if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                return Err(format!("目标 {label} 变为目录，拒绝操作"));
+            }
             if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                 return Err(format!("目标 {label} 变为重解析点，拒绝操作"));
             }
