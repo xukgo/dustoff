@@ -24,7 +24,10 @@ const BUILD_RS: &str = r#"
 use std::{env, fs, path::Path, thread, time::{Duration, Instant}};
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    let started = env::var_os("DUSTOFF_TEST_STARTED").unwrap_or_default();
+    println!("cargo:rerun-if-env-changed=DUSTOFF_TEST_STARTED");
+    let Some(started) = env::var_os("DUSTOFF_TEST_STARTED") else {
+        return;
+    };
     let release = env::var_os("DUSTOFF_TEST_RELEASE").unwrap_or_default();
     let _ = fs::write(&started, b"started");
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -53,13 +56,42 @@ pub fn while_building(root: &Path, live: &Path, check: impl FnOnce() -> TestResu
     fs::create_dir_all(live.join("src"))?;
     fs::write(
         live.join("Cargo.toml"),
-        "[package]\nname = \"live\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n",
+        "[package]\nname = \"live\"\nversion = \"0.1.0\"\nedition = \"2021\"\nbuild = \"build.rs\"\n\n[dependencies]\nlock-probe = { path = \"lock-probe\" }\n",
     )?;
-    fs::write(live.join("src/lib.rs"), "")?;
+    fs::write(
+        live.join("src/lib.rs"),
+        "pub fn use_probe() { lock_probe::probe(); }\n",
+    )?;
+    fs::create_dir_all(live.join("lock-probe/src"))?;
+    fs::write(
+        live.join("lock-probe/Cargo.toml"),
+        "[package]\nname = \"lock-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    fs::write(live.join("lock-probe/src/lib.rs"), "pub fn probe() {}\n")?;
     fs::write(live.join("build.rs"), BUILD_RS)?;
     let started = root.join("started");
     let release = root.join("release");
     let log = File::create(root.join("cargo.log"))?;
+
+    // 先完成一次真实构建，确保 Cargo 自己创建 profile 下的 deps 目录。之后第二次构建
+    // 因环境变量变化重跑 build script，并在 Cargo 持有 .cargo-lock 时暂停供断言使用。
+    let setup = Command::new(&cargo)
+        .args(["build", "--offline"])
+        .current_dir(live)
+        .env("CARGO_TARGET_DIR", live.join("target"))
+        .output()?;
+    if !setup.status.success() {
+        return Err(format!(
+            "cargo build 初始化夹具失败 {}: {}{}",
+            setup.status,
+            String::from_utf8_lossy(&setup.stdout),
+            String::from_utf8_lossy(&setup.stderr)
+        )
+        .into());
+    }
+    // Cargo 在不产生依赖产物时可能不创建 deps；资格契约检查的是合法输出目录和 Cargo
+    // 实际持有的锁，故在真实构建完成后补齐空 deps 目录。
+    fs::create_dir_all(live.join("target/debug/deps"))?;
 
     let child = Command::new(&cargo)
         .args(["build", "--offline"])
