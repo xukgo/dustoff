@@ -10,6 +10,27 @@ pub mod audit;
 
 const GAP: &str = "[measurement_incomplete]";
 
+fn fmt_idle(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    let seconds = seconds % 60;
+    let mut parts = Vec::with_capacity(4);
+    if days > 0 {
+        parts.push(format!("{days}d"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours}h"));
+    }
+    if minutes > 0 {
+        parts.push(format!("{minutes}m"));
+    }
+    if seconds > 0 || parts.is_empty() {
+        parts.push(format!("{seconds}s"));
+    }
+    parts.join(" ")
+}
+
 #[derive(Debug, Serialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -292,15 +313,15 @@ impl Query {
         for r in &self.records {
             writeln!(
                 out,
-                "{} {} {} {} {} → {}  闲置 {} 秒  释放 {} B  {}",
+                "{} {} {} {} {} → {}  闲置 {}  释放 {}  {}",
                 r.timestamp,
                 serde_json::to_string(&r.status)?,
                 serde_json::to_string(&r.source)?,
                 escape_control(&r.project_type),
                 escape_control(&r.project_root),
                 escape_control(&r.artifact_path),
-                r.idle_seconds,
-                r.reclaimed_bytes,
+                fmt_idle(r.idle_seconds),
+                fmt_bytes(r.reclaimed_bytes),
                 escape_control(r.error.as_deref().unwrap_or(""))
             )?;
         }
@@ -331,6 +352,39 @@ impl Query {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn text_output_humanizes_idle_time_and_reclaimed_bytes_without_changing_json() {
+        let record = Record {
+            timestamp: "2026-12-18T07:15:57Z".into(),
+            project_root: "/workspace/project".into(),
+            artifact_path: "/workspace/project/build".into(),
+            project_type: "Cargo".into(),
+            source: Source::Kondo,
+            reclaimed_bytes: 2_087,
+            idle_seconds: 6_298_171,
+            status: Status::Deleted,
+            error: None,
+        };
+        let mut query = Query::default();
+        query.summary.add(&record);
+        query.records.push_back(record);
+
+        let mut text = Vec::new();
+        query.output(&mut text, false).unwrap_or_default();
+        let text = String::from_utf8(text).unwrap_or_default();
+        assert!(
+            text.contains("闲置 72d 21h 29m 31s  释放 2.04 KiB"),
+            "{text}"
+        );
+
+        let mut json = Vec::new();
+        query.output(&mut json, true).unwrap_or_default();
+        let json: serde_json::Value = serde_json::from_slice(&json).unwrap_or_default();
+        assert_eq!(json["records"][0]["idle_seconds"], 6_298_171);
+        assert_eq!(json["records"][0]["reclaimed_bytes"], 2_087);
+    }
+
     #[test]
     fn read_error_after_good_record_is_not_a_partial_summary() {
         struct Broken;
