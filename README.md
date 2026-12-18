@@ -13,6 +13,7 @@ Dustoff 是一个 Rust 编写的 Linux / Windows 开发目录构建产物清理�
 
 ## 文档入口
 
+- [用户手册](docs/user-guide/index.md)：安装、配置、预演、清理、定时运行和故障排查。
 - [设计入口](docs/design/index.md)：产品边界、架构、命令契约和验收导航。
 - [验收规格](docs/design/verification/index.md)：按能力域组织的条件、动作和预期结果。
 - [当前状态](docs/state.md)：源码基线、活动任务、已知限制和待验证假设。
